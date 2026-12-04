@@ -1,0 +1,191 @@
+<?php
+require_once __DIR__ . '/config.php';
+require_once __DIR__ . '/includes/auth.php';
+require_once __DIR__ . '/includes/layout.php';
+
+require_admin();
+
+// Dashboard KPIs
+$medCount = (int)($conn->query('SELECT COUNT(*) AS c FROM meds')->fetch_assoc()['c'] ?? 0);
+$totalUnits = (int)($conn->query('SELECT COALESCE(SUM(med_qty), 0) AS s FROM meds')->fetch_assoc()['s'] ?? 0);
+$lowStockCount = (int)($conn->query('SELECT COUNT(*) AS c FROM meds WHERE med_qty < 50')->fetch_assoc()['c'] ?? 0);
+$expiringCount = (int)($conn->query('SELECT COUNT(*) AS c FROM purchase WHERE exp_date <= DATE_ADD(CURDATE(), INTERVAL 6 MONTH)')->fetch_assoc()['c'] ?? 0);
+$totalRevenue = (float)($conn->query('SELECT COALESCE(SUM(total_amt), 0) AS s FROM sales')->fetch_assoc()['s'] ?? 0);
+$customerCount = (int)($conn->query('SELECT COUNT(*) AS c FROM customer')->fetch_assoc()['c'] ?? 0);
+
+// Low stock preview
+$lowStockRows = [];
+$resLow = $conn->query('SELECT med_id, med_name, med_qty, category, location_rack FROM meds WHERE med_qty < 50 ORDER BY med_qty ASC LIMIT 5');
+if ($resLow) {
+    while ($r = $resLow->fetch_assoc()) {
+        $lowStockRows[] = $r;
+    }
+}
+
+// Recent sales preview
+$recentSales = [];
+$resSales = $conn->query(
+    "SELECT s.sale_id, s.s_date, s.s_time, s.total_amt, CONCAT(c.c_fname, ' ', c.c_lname) AS customer_name
+     FROM sales s
+     LEFT JOIN customer c ON c.c_id = s.c_id
+     ORDER BY s.sale_id DESC
+     LIMIT 5"
+);
+if ($resSales) {
+    while ($r = $resSales->fetch_assoc()) {
+        $recentSales[] = $r;
+    }
+}
+
+$headerBtn = '<a href="pos1.php" class="btn btn-primary btn-sm">' . icon('plus', 16) . '<span>New Sale</span></a>';
+render_page_start('Admin Dashboard', 'admin', (string)$_SESSION['user'], 'Overview of inventory health, sales activity, and alerts', $headerBtn);
+?>
+
+<section class="kpi-grid" aria-label="Key metrics">
+  <a href="inventory-view.php" class="kpi-card">
+    <div>
+      <div class="kpi-label">Total Medicines</div>
+      <div class="kpi-value"><?= $medCount ?></div>
+      <div class="kpi-sub"><?= number_format($totalUnits) ?> units in stock</div>
+    </div>
+    <span class="kpi-icon"><?= icon('pill', 22) ?></span>
+  </a>
+
+  <a href="sales-view.php" class="kpi-card">
+    <div>
+      <div class="kpi-label">Total Sales Revenue</div>
+      <div class="kpi-value"><?= e(format_currency($totalRevenue)) ?></div>
+      <div class="kpi-sub"><?= $customerCount ?> registered customers</div>
+    </div>
+    <span class="kpi-icon is-info"><?= icon('chart', 22) ?></span>
+  </a>
+
+  <a href="stockreport.php" class="kpi-card">
+    <div>
+      <div class="kpi-label">Low Stock Alerts</div>
+      <div class="kpi-value"><?= $lowStockCount ?></div>
+      <div class="kpi-sub">Medicines below 50 units</div>
+    </div>
+    <span class="kpi-icon is-warning"><?= icon('alert', 22) ?></span>
+  </a>
+
+  <a href="expiryreport.php" class="kpi-card">
+    <div>
+      <div class="kpi-label">Expiring Soon</div>
+      <div class="kpi-value"><?= $expiringCount ?></div>
+      <div class="kpi-sub">Batches within 6 months</div>
+    </div>
+    <span class="kpi-icon is-danger"><?= icon('clock', 22) ?></span>
+  </a>
+</section>
+
+<section class="quick-actions-grid" aria-label="Quick actions">
+  <a href="pos1.php" class="action-tile">
+    <span class="action-tile-icon"><?= icon('cart', 22) ?></span>
+    <span class="action-tile-body">
+      <strong>Point of Sale</strong>
+      <span>Create a new customer invoice</span>
+    </span>
+  </a>
+  <a href="inventory-view.php" class="action-tile">
+    <span class="action-tile-icon"><?= icon('pill', 22) ?></span>
+    <span class="action-tile-body">
+      <strong>Manage Inventory</strong>
+      <span>Browse, search &amp; update stock</span>
+    </span>
+  </a>
+  <a href="purchase-add.php" class="action-tile">
+    <span class="action-tile-icon"><?= icon('package', 22) ?></span>
+    <span class="action-tile-body">
+      <strong>Record Purchase</strong>
+      <span>Restock from suppliers</span>
+    </span>
+  </a>
+  <a href="employee-view.php" class="action-tile">
+    <span class="action-tile-icon"><?= icon('users', 22) ?></span>
+    <span class="action-tile-body">
+      <strong>Staff Directory</strong>
+      <span>Manage pharmacists &amp; roles</span>
+    </span>
+  </a>
+  <a href="salesreport.php" class="action-tile">
+    <span class="action-tile-icon"><?= icon('receipt', 22) ?></span>
+    <span class="action-tile-body">
+      <strong>Transactions Report</strong>
+      <span>View profit &amp; date-range totals</span>
+    </span>
+  </a>
+</section>
+
+<div class="dashboard-split">
+  <section class="card">
+    <div class="card-header">
+      <h2 class="card-title">Low Stock Watchlist</h2>
+      <a href="stockreport.php" class="btn btn-ghost btn-sm">View all</a>
+    </div>
+    <div class="table-wrapper" tabindex="0" role="region" aria-label="Low stock medicines">
+      <table class="data-table" style="min-inline-size: 420px;">
+        <thead>
+          <tr>
+            <th scope="col">Medicine</th>
+            <th scope="col">Category</th>
+            <th scope="col">Rack</th>
+            <th scope="col">Qty</th>
+          </tr>
+        </thead>
+        <tbody>
+          <?php if (empty($lowStockRows)): ?>
+            <tr><td colspan="4" class="empty-state">All medicines are sufficiently stocked.</td></tr>
+          <?php else: ?>
+            <?php foreach ($lowStockRows as $row): ?>
+              <tr>
+                <td><strong><?= e($row['med_name']) ?></strong></td>
+                <td><?= e($row['category']) ?></td>
+                <td><?= e($row['location_rack']) ?></td>
+                <td class="num"><span class="badge badge-danger"><?= (int)$row['med_qty'] ?></span></td>
+              </tr>
+            <?php endforeach; ?>
+          <?php endif; ?>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-header">
+      <h2 class="card-title">Recent Sales Invoices</h2>
+      <a href="sales-view.php" class="btn btn-ghost btn-sm">View all</a>
+    </div>
+    <div class="table-wrapper" tabindex="0" role="region" aria-label="Recent sales invoices">
+      <table class="data-table" style="min-inline-size: 420px;">
+        <thead>
+          <tr>
+            <th scope="col">Invoice</th>
+            <th scope="col">Customer</th>
+            <th scope="col">Date</th>
+            <th scope="col">Amount</th>
+          </tr>
+        </thead>
+        <tbody>
+          <?php if (empty($recentSales)): ?>
+            <tr><td colspan="4" class="empty-state">No sales recorded yet.</td></tr>
+          <?php else: ?>
+            <?php foreach ($recentSales as $sale): ?>
+              <tr>
+                <td class="num"><a href="pos2.php?sid=<?= (int)$sale['sale_id'] ?>">#<?= (int)$sale['sale_id'] ?></a></td>
+                <td><?= e($sale['customer_name'] ?: 'Walk-in') ?></td>
+                <td class="num"><?= e($sale['s_date']) ?></td>
+                <td class="num"><strong><?= e(format_currency($sale['total_amt'])) ?></strong></td>
+              </tr>
+            <?php endforeach; ?>
+          <?php endif; ?>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<?php
+$conn->close();
+require_once __DIR__ . '/includes/footer.php';
+?>

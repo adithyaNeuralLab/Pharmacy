@@ -1,0 +1,97 @@
+<?php
+require_once __DIR__ . '/config.php';
+require_once __DIR__ . '/includes/auth.php';
+require_once __DIR__ . '/includes/layout.php';
+
+require_pharmacist();
+$ename = get_pharmacist_name($conn);
+
+$searchTerm = trim($_POST['valuetosearch'] ?? $_GET['q'] ?? '');
+$rows = [];
+
+if ($searchTerm !== '') {
+    $stmt = $conn->prepare('CALL `SEARCH_INVENTORY`(?)');
+    $stmt->bind_param('s', $searchTerm);
+    $stmt->execute();
+    $res = $stmt->get_result();
+    if ($res) {
+        while ($r = $res->fetch_assoc()) {
+            $rows[] = $r;
+        }
+        $res->free();
+    }
+    $stmt->close();
+    while ($conn->more_results() && $conn->next_result()) {
+    }
+} else {
+    $res = $conn->query('SELECT med_id AS medid, med_name AS medname, med_qty AS medqty, category AS medcategory, med_price AS medprice, location_rack AS medlocation FROM meds ORDER BY med_name ASC');
+    if ($res) {
+        while ($r = $res->fetch_assoc()) {
+            $rows[] = $r;
+        }
+    }
+}
+
+$headerBtn = '<a href="pharm-pos1.php" class="btn btn-primary btn-sm">' . icon('cart', 16) . '<span>Go to POS</span></a>';
+render_page_start('Inventory Lookup', 'pharmacist', $ename, 'Search medicines by name, category, ID, or rack location', $headerBtn);
+?>
+
+<section class="card">
+  <div class="table-toolbar">
+    <search style="flex: 1 1 320px; max-inline-size: 560px;">
+      <form method="post" action="pharm-inventory.php" style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+        <div class="search-box" style="flex: 1 1 220px;">
+          <span class="search-icon"><?= icon('search', 16) ?></span>
+          <input type="search" id="pharm-inv-search" name="valuetosearch" value="<?= e($searchTerm) ?>" placeholder="Search medicine name, category, or rack..." aria-label="Search medicines" data-table-filter="pharm-inv-table">
+        </div>
+        <button type="submit" name="search" value="1" class="btn btn-primary">Search</button>
+        <?php if ($searchTerm !== ''): ?>
+          <a href="pharm-inventory.php" class="btn btn-secondary">Reset</a>
+        <?php endif; ?>
+      </form>
+    </search>
+    <div class="toolbar-meta">
+      <span data-row-count="pharm-inv-table"><?= count($rows) ?> record<?= count($rows) === 1 ? '' : 's' ?></span>
+    </div>
+  </div>
+
+  <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="pharm-inv-caption">
+    <table class="data-table" id="pharm-inv-table" data-sortable>
+      <caption id="pharm-inv-caption" class="visually-hidden">Medicine inventory search results</caption>
+      <thead>
+        <tr>
+          <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="pharm-inv-table" command="--sort" aria-description="Sortable"><span>ID</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
+          <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="pharm-inv-table" command="--sort" aria-description="Sortable"><span>Medicine Name</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
+          <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="pharm-inv-table" command="--sort" aria-description="Sortable"><span>Available</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
+          <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="pharm-inv-table" command="--sort" aria-description="Sortable"><span>Category</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
+          <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="pharm-inv-table" command="--sort" aria-description="Sortable"><span>Price</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
+          <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="pharm-inv-table" command="--sort" aria-description="Sortable"><span>Rack Location</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
+        </tr>
+      </thead>
+      <tbody>
+        <?php if (empty($rows)): ?>
+          <tr data-empty-row><td colspan="6" class="empty-state">No medicines matched your search.</td></tr>
+        <?php else: ?>
+          <?php foreach ($rows as $row):
+            $qty = (int)$row['medqty'];
+            $badgeClass = $qty <= 0 ? 'badge-danger' : ($qty < 50 ? 'badge-warning' : 'badge-success');
+          ?>
+            <tr>
+              <td class="num" data-value="<?= (int)$row['medid'] ?>">#<?= (int)$row['medid'] ?></td>
+              <td><strong><?= e($row['medname']) ?></strong></td>
+              <td class="num" data-value="<?= $qty ?>"><span class="badge <?= $badgeClass ?>"><?= $qty ?> units</span></td>
+              <td><span class="badge badge-neutral"><?= e($row['medcategory']) ?></span></td>
+              <td class="num" data-value="<?= (float)$row['medprice'] ?>"><?= e(format_currency($row['medprice'])) ?></td>
+              <td><strong><?= e($row['medlocation']) ?></strong></td>
+            </tr>
+          <?php endforeach; ?>
+        <?php endif; ?>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<?php
+$conn->close();
+require_once __DIR__ . '/includes/footer.php';
+?>

@@ -1,0 +1,130 @@
+<?php
+require_once __DIR__ . '/config.php';
+require_once __DIR__ . '/includes/auth.php';
+require_once __DIR__ . '/includes/icons.php';
+
+if (!empty($_SESSION['user']) && ($_SESSION['role'] ?? '') === 'pharmacist') {
+    header('Location: pharmmainpage.php');
+    exit();
+}
+
+$error = '';
+$usernameValue = '';
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (isset($_POST['psubmit'])) {
+        header('Location: mainpage.php');
+        exit();
+    }
+
+    if (isset($_POST['submit'])) {
+        $usernameValue = trim($_POST['uname'] ?? '');
+        $password = $_POST['pwd'] ?? '';
+
+        if ($usernameValue === '' || $password === '') {
+            $error = 'Please enter both username and password.';
+        } else {
+            $stmt = $conn->prepare('SELECT e_id FROM emplogin WHERE e_username = ? AND e_pass = ? LIMIT 1');
+            $stmt->bind_param('ss', $usernameValue, $password);
+            $stmt->execute();
+            $res = $stmt->get_result();
+            $row = $res->fetch_assoc();
+            $stmt->close();
+
+            if (!$row) {
+                $error = 'Invalid pharmacist username or password.';
+            } else {
+                session_regenerate_id(true);
+                $_SESSION['user'] = (int)$row['e_id'];
+                $_SESSION['role'] = 'pharmacist';
+                $name = get_pharmacist_name($conn);
+                set_flash('success', 'Welcome back, ' . $name . '!');
+                header('Location: pharmmainpage.php');
+                exit();
+            }
+        }
+    }
+}
+
+$flash = get_flash();
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Pharmacist Login | Pharmacia DBMS</title>
+  <link rel="stylesheet" href="assets/css/app.css">
+</head>
+<body class="auth-page">
+  <main class="auth-container">
+    <div class="auth-card">
+      <section class="auth-hero" aria-label="System overview">
+        <div>
+          <span class="auth-hero-badge"><?= icon('cross', 16) ?> Pharmacia DBMS</span>
+          <h1>Pharmacist Point of Sale &amp; Dispensing</h1>
+          <p>Fast medicine lookup by rack location, customer registration, and instant invoice generation.</p>
+        </div>
+
+        <ul class="auth-feature-list" role="list">
+          <li><?= icon('check', 16) ?> Instant medicine &amp; rack location search</li>
+          <li><?= icon('check', 16) ?> Stock-validated point-of-sale billing</li>
+          <li><?= icon('check', 16) ?> Quick customer lookup &amp; onboarding</li>
+          <li><?= icon('check', 16) ?> Print-ready customer receipts</li>
+        </ul>
+      </section>
+
+      <section class="auth-panel" aria-labelledby="login-heading">
+        <div class="role-switcher" role="navigation" aria-label="Login portal switch">
+          <a href="mainpage.php" class="role-tab">Admin Portal</a>
+          <a href="mainpage1.php" class="role-tab is-active" aria-current="page">Pharmacist Portal</a>
+        </div>
+
+        <h2 id="login-heading">Pharmacist Sign In</h2>
+        <p class="auth-lead">Sign in with your employee credentials to access the counter workspace.</p>
+
+        <?php if ($flash): ?>
+          <div class="alert alert-<?= e($flash['type']) ?>" role="status">
+            <span><?= e($flash['message']) ?></span>
+          </div>
+        <?php endif; ?>
+
+        <?php if ($error !== ''): ?>
+          <div class="alert alert-error" role="alert">
+            <span><?= e($error) ?></span>
+          </div>
+        <?php endif; ?>
+
+        <form method="post" action="mainpage1.php" data-validate>
+          <div class="form-field" style="margin-block-end: 1rem;">
+            <label for="uname">Username <span class="req" aria-hidden="true">*</span></label>
+            <input type="text" id="uname" name="uname" value="<?= e($usernameValue) ?>" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" required autofocus>
+          </div>
+
+          <div class="form-field" style="margin-block-end: 1.25rem;">
+            <label for="pwd">Password <span class="req" aria-hidden="true">*</span></label>
+            <div class="password-wrap">
+              <input type="password" id="pwd" name="pwd" autocomplete="current-password" required>
+              <button type="button" class="password-toggle" data-toggle-password="pwd" aria-pressed="false" aria-label="Show password">
+                <?= icon('eye', 18) ?>
+              </button>
+            </div>
+          </div>
+
+          <button type="submit" name="submit" value="1" class="btn btn-primary" style="inline-size: 100%;">Sign In as Pharmacist</button>
+        </form>
+
+        <div class="demo-hint">
+          <strong>Default Demo Pharmacist:</strong> Username <code>pharmacist</code> &bull; Password <code>pharma123</code>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="app-footer">
+    <p>Developed by Adarsha A P &amp; Adithya M &bull; VCET CSE &bull; Pharmacia DBMS</p>
+  </footer>
+
+  <script src="assets/js/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,130 @@
+<?php
+require_once __DIR__ . '/config.php';
+require_once __DIR__ . '/includes/auth.php';
+require_once __DIR__ . '/includes/icons.php';
+
+if (!empty($_SESSION['user']) && ($_SESSION['role'] ?? '') === 'admin') {
+    header('Location: adminmainpage.php');
+    exit();
+}
+
+$error = '';
+$usernameValue = '';
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (isset($_POST['psubmit'])) {
+        header('Location: mainpage1.php');
+        exit();
+    }
+
+    if (isset($_POST['submit'])) {
+        $usernameValue = trim($_POST['uname'] ?? '');
+        $password = $_POST['pwd'] ?? '';
+
+        if ($usernameValue === '' || $password === '') {
+            $error = 'Please enter both username and password.';
+        } else {
+            $stmt = $conn->prepare('SELECT id, a_username FROM admin WHERE a_username = ? AND a_password = ? LIMIT 1');
+            $stmt->bind_param('ss', $usernameValue, $password);
+            $stmt->execute();
+            $res = $stmt->get_result();
+            $row = $res->fetch_assoc();
+            $stmt->close();
+
+            if (!$row) {
+                $error = 'Invalid administrator username or password.';
+            } else {
+                session_regenerate_id(true);
+                $_SESSION['user'] = $row['a_username'];
+                $_SESSION['admin_id'] = (int)$row['id'];
+                $_SESSION['role'] = 'admin';
+                set_flash('success', 'Welcome back, ' . $row['a_username'] . '!');
+                header('Location: adminmainpage.php');
+                exit();
+            }
+        }
+    }
+}
+
+$flash = get_flash();
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Admin Login | Pharmacia DBMS</title>
+  <link rel="stylesheet" href="assets/css/app.css">
+</head>
+<body class="auth-page">
+  <main class="auth-container">
+    <div class="auth-card">
+      <section class="auth-hero" aria-label="System overview">
+        <div>
+          <span class="auth-hero-badge"><?= icon('cross', 16) ?> Pharmacia DBMS</span>
+          <h1>Drug Database &amp; Pharmacy Management</h1>
+          <p>Streamlined inventory control, supplier procurement, point-of-sale billing, and real-time stock &amp; expiry analytics.</p>
+        </div>
+
+        <ul class="auth-feature-list" role="list">
+          <li><?= icon('check', 16) ?> Real-time inventory &amp; low-stock alerts</li>
+          <li><?= icon('check', 16) ?> Automated stock triggers on purchases &amp; sales</li>
+          <li><?= icon('check', 16) ?> Printable POS invoices &amp; profit reports</li>
+          <li><?= icon('check', 16) ?> Role-based access for Admins &amp; Pharmacists</li>
+        </ul>
+      </section>
+
+      <section class="auth-panel" aria-labelledby="login-heading">
+        <div class="role-switcher" role="navigation" aria-label="Login portal switch">
+          <a href="mainpage.php" class="role-tab is-active" aria-current="page">Admin Portal</a>
+          <a href="mainpage1.php" class="role-tab">Pharmacist Portal</a>
+        </div>
+
+        <h2 id="login-heading">Administrator Sign In</h2>
+        <p class="auth-lead">Sign in to manage medicines, staff, suppliers, and financial reports.</p>
+
+        <?php if ($flash): ?>
+          <div class="alert alert-<?= e($flash['type']) ?>" role="status">
+            <span><?= e($flash['message']) ?></span>
+          </div>
+        <?php endif; ?>
+
+        <?php if ($error !== ''): ?>
+          <div class="alert alert-error" role="alert">
+            <span><?= e($error) ?></span>
+          </div>
+        <?php endif; ?>
+
+        <form method="post" action="mainpage.php" data-validate>
+          <div class="form-field" style="margin-block-end: 1rem;">
+            <label for="uname">Username <span class="req" aria-hidden="true">*</span></label>
+            <input type="text" id="uname" name="uname" value="<?= e($usernameValue) ?>" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" required autofocus>
+          </div>
+
+          <div class="form-field" style="margin-block-end: 1.25rem;">
+            <label for="pwd">Password <span class="req" aria-hidden="true">*</span></label>
+            <div class="password-wrap">
+              <input type="password" id="pwd" name="pwd" autocomplete="current-password" required>
+              <button type="button" class="password-toggle" data-toggle-password="pwd" aria-pressed="false" aria-label="Show password">
+                <?= icon('eye', 18) ?>
+              </button>
+            </div>
+          </div>
+
+          <button type="submit" name="submit" value="1" class="btn btn-primary" style="inline-size: 100%;">Sign In as Admin</button>
+        </form>
+
+        <div class="demo-hint">
+          <strong>Default Demo Admin:</strong> Username <code>admin</code> &bull; Password <code>admin123</code>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="app-footer">
+    <p>Developed by Adarsha A P &amp; Adithya M &bull; VCET CSE &bull; Pharmacia DBMS</p>
+  </footer>
+
+  <script src="assets/js/app.js" defer></script>
+</body>
+</html>
