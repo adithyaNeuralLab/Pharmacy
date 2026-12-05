@@ -1,5 +1,7 @@
 # Pharmacia — Pharmacy Management System (PHP & MySQL)
 
+**Current Version:** `v2.0.1`
+
 A modern, responsive **Pharmacy & Drug Database Management System (DBMS)** built with **PHP**, **MySQL**, **HTML5**, **CSS3**, and **Vanilla JavaScript**. It provides role-based portals for **Administrators** and **Pharmacists** covering batch-wise FEFO inventory, barcode scanning, automatic reorder suggestions, supplier purchase orders, digital prescriptions, drug interaction checks, returns/refunds, customer loyalty rewards, and financial/expiry analytics.
 
 ---
@@ -186,10 +188,12 @@ Sample seeded barcodes for testing POS / Inventory scanning: `8901010001015` (Pa
 | Branch | `staging` | Pre-release verification |
 | Branch | `release/v1.1.0` | v1.1.0 release preparation branch |
 | Branch | `release/v2.0.0` | v2.0.0 release preparation branch |
+| Branch | `release/v2.0.1` | v2.0.1 security, E2E test suite & Windows installer release branch |
 | Tag | `v0.1.0` | Initial repository setup (`LICENSE`) |
 | Tag | `v1.0.0` | Modernized UI, security, SQL schema & baseline |
 | Tag | `v1.1.0` | Simplified navigation, POS/dashboard upgrades, pharmacist sales history & CSV export |
 | Tag | `v2.0.0` | Batch/FEFO inventory, barcode scanning, auto reorder & POs, digital Rx, returns/refunds, drug interactions & loyalty system |
+| Tag | `v2.0.1` | Security hardening (bcrypt, rate limiting, RBAC/IDOR, secure Rx streaming), E2E test suite & standalone Windows `.exe` installer |
 
 ---
 
