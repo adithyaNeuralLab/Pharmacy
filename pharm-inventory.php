@@ -38,13 +38,16 @@ render_page_start('Inventory Lookup', 'pharmacist', $ename, 'Search medicines by
 
 <section class="card">
   <div class="table-toolbar">
-    <search style="flex: 1 1 320px; max-inline-size: 560px;">
+    <search style="flex: 1 1 320px; max-inline-size: 620px;">
       <form method="post" action="pharm-inventory.php" style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
         <div class="search-box" style="flex: 1 1 220px;">
           <span class="search-icon"><?= icon('search', 16) ?></span>
-          <input type="search" id="pharm-inv-search" name="valuetosearch" value="<?= e($searchTerm) ?>" placeholder="Search medicine name, category, or rack..." aria-label="Search medicines" data-table-filter="pharm-inv-table">
+          <input type="search" id="pharm-inv-search" name="valuetosearch" value="<?= e($searchTerm) ?>" placeholder="Search or scan barcode, name, rack..." aria-label="Search medicines" data-table-filter="pharm-inv-table" data-barcode-input>
           <kbd class="search-kbd" aria-hidden="true">/</kbd>
         </div>
+        <button type="button" class="btn btn-secondary btn-sm" data-barcode-scan-btn="pharm-inv-search" title="Scan barcode with camera">
+          <?= icon('camera', 15) ?><span>Scan</span>
+        </button>
         <button type="submit" name="search" value="1" class="btn btn-primary">Search</button>
         <?php if ($searchTerm !== ''): ?>
           <a href="pharm-inventory.php" class="btn btn-secondary">Reset</a>

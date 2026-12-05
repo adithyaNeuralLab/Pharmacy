@@ -30,6 +30,25 @@
     </form>
   </dialog>
 
+  <!-- Accessible Camera Barcode Scanner Modal -->
+  <dialog id="barcode-scanner-dialog" class="modal-dialog" aria-labelledby="barcode-scanner-title" closedby="any">
+    <div class="modal-card">
+      <div class="modal-header">
+        <span class="modal-icon-info"><?= icon('camera', 22) ?></span>
+        <div>
+          <h2 id="barcode-scanner-title" class="modal-title">Scan Medicine Barcode</h2>
+          <p id="barcode-scanner-status" class="modal-desc">Point your camera at a medicine barcode or enter it manually.</p>
+        </div>
+      </div>
+      <div class="scanner-viewport-wrap">
+        <video id="barcode-scanner-video" class="scanner-video" playsinline muted></video>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" data-scanner-close autofocus>Close</button>
+      </div>
+    </div>
+  </dialog>
+
   <div id="table-live-status" class="visually-hidden" role="status" aria-live="polite"></div>
 
   <script src="assets/js/app.js" defer></script>

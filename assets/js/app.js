@@ -25,6 +25,7 @@ document.addEventListener('DOMContentLoaded', () => {
   initCsvExports();
   initDeleteDialogs();
   initFormValidation();
+  initBarcodeTools();
 });
 
 function initThemeToggle() {
@@ -365,6 +366,117 @@ function initFormValidation() {
       const invalid = form.querySelector(':invalid');
       if (invalid) {
         invalid.focus();
+      }
+    });
+  });
+}
+
+function initBarcodeTools() {
+  // Generate valid EAN-13 barcode helper
+  document.querySelectorAll('[data-generate-barcode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetId = btn.getAttribute('data-generate-barcode');
+      const input = targetId ? document.getElementById(targetId) : null;
+      if (!input) return;
+      const base12 = '890' + String(Math.floor(100000000 + Math.random() * 900000000));
+      let sum = 0;
+      for (let i = 0; i < 12; i++) {
+        sum += parseInt(base12[i], 10) * (i % 2 === 0 ? 1 : 3);
+      }
+      const check = (10 - (sum % 10)) % 10;
+      input.value = base12 + String(check);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  });
+
+  // Keyboard-wedge USB barcode scanner input handling
+  document.querySelectorAll('[data-barcode-input]').forEach((input) => {
+    input.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      const code = input.value.trim();
+      if (!code) return;
+      e.preventDefault();
+      input.dispatchEvent(new CustomEvent('barcode:detected', { bubbles: true, detail: { code } }));
+    });
+  });
+
+  // Camera BarcodeDetector modal
+  const dialog = document.getElementById('barcode-scanner-dialog');
+  if (!dialog) return;
+
+  const video = document.getElementById('barcode-scanner-video');
+  const statusEl = document.getElementById('barcode-scanner-status');
+  let activeStream = null;
+  let scanFrameId = null;
+  let activeTargetInput = null;
+
+  const stopScanner = () => {
+    if (scanFrameId) {
+      cancelAnimationFrame(scanFrameId);
+      scanFrameId = null;
+    }
+    if (activeStream) {
+      activeStream.getTracks().forEach((t) => t.stop());
+      activeStream = null;
+    }
+    if (video) video.srcObject = null;
+  };
+
+  dialog.addEventListener('close', stopScanner);
+  dialog.querySelectorAll('[data-scanner-close]').forEach((btn) => {
+    btn.addEventListener('click', () => dialog.close());
+  });
+
+  document.querySelectorAll('[data-barcode-scan-btn]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const targetId = btn.getAttribute('data-barcode-scan-btn');
+      activeTargetInput = targetId ? document.getElementById(targetId) : null;
+      dialog.showModal();
+
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        if (statusEl) statusEl.textContent = 'Camera access requires HTTPS or localhost. Use a USB scanner or type the barcode manually.';
+        return;
+      }
+
+      if (!('BarcodeDetector' in window)) {
+        if (statusEl) statusEl.textContent = 'Live camera BarcodeDetector is not supported in this browser. Use a USB barcode scanner or type the code manually.';
+        return;
+      }
+
+      try {
+        if (statusEl) statusEl.textContent = 'Starting camera... Point at a barcode.';
+        activeStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+        if (video) {
+          video.srcObject = activeStream;
+          await video.play();
+        }
+        const detector = new window.BarcodeDetector({
+          formats: ['ean_13', 'ean_8', 'code_128', 'code_39', 'upc_a', 'upc_e', 'qr_code']
+        });
+
+        const tick = async () => {
+          if (!dialog.open || !video || video.readyState < 2) {
+            if (dialog.open) scanFrameId = requestAnimationFrame(tick);
+            return;
+          }
+          try {
+            const barcodes = await detector.detect(video);
+            if (barcodes.length > 0 && barcodes[0].rawValue) {
+              const code = barcodes[0].rawValue.trim();
+              if (activeTargetInput) {
+                activeTargetInput.value = code;
+                activeTargetInput.dispatchEvent(new Event('input', { bubbles: true }));
+                activeTargetInput.dispatchEvent(new CustomEvent('barcode:detected', { bubbles: true, detail: { code } }));
+              }
+              dialog.close();
+              return;
+            }
+          } catch (err) {}
+          scanFrameId = requestAnimationFrame(tick);
+        };
+        scanFrameId = requestAnimationFrame(tick);
+      } catch (err) {
+        if (statusEl) statusEl.textContent = 'Camera permission denied or unavailable. Please enter the barcode manually.';
       }
     });
   });

@@ -6,30 +6,40 @@ require_once __DIR__ . '/includes/layout.php';
 require_admin();
 
 $rows = [];
-$res = $conn->query('SELECT med_id, med_name, med_qty, category, med_price, location_rack FROM meds ORDER BY med_id ASC');
+$res = $conn->query(
+    'SELECT med_id, med_name, med_qty, min_stock, category, med_price, location_rack, barcode, composition, requires_rx
+     FROM meds ORDER BY med_id ASC'
+);
 if ($res) {
     while ($r = $res->fetch_assoc()) {
         $rows[] = $r;
     }
 }
 
-$headerBtn = '<a href="inventory-add.php" class="btn btn-primary btn-sm">' . icon('plus', 16) . '<span>Add Medicine</span></a>';
-render_page_start('Medicine Inventory', 'admin', (string)$_SESSION['user'], 'Manage stock levels, categories, pricing, and rack locations', $headerBtn);
+$headerBtn = '<div style="display:flex;gap:0.5rem;flex-wrap:wrap;"><a href="batches.php" class="btn btn-secondary btn-sm">' . icon('layers', 16) . '<span>Batches &amp; FEFO</span></a><a href="inventory-add.php" class="btn btn-primary btn-sm">' . icon('plus', 16) . '<span>Add Medicine</span></a></div>';
+render_page_start('Medicine Inventory', 'admin', (string)$_SESSION['user'], 'Manage stock levels, barcodes, reorder thresholds, and rack locations', $headerBtn);
 ?>
 
 <section class="card">
   <div class="table-toolbar">
-    <search class="search-box">
-      <span class="search-icon"><?= icon('search', 16) ?></span>
-      <input type="search" id="inventory-search" placeholder="Filter by ID, name, category, or rack..." aria-label="Filter medicines" data-table-filter="inventory-table">
-      <kbd class="search-kbd" aria-hidden="true">/</kbd>
-    </search>
+    <div class="scan-bar" style="flex: 1 1 300px; max-inline-size: 460px;">
+      <search class="search-box">
+        <span class="search-icon"><?= icon('search', 16) ?></span>
+        <input type="search" id="inventory-search" placeholder="Filter or scan barcode, ID, name, rack..." aria-label="Filter medicines" data-table-filter="inventory-table" data-barcode-input>
+        <kbd class="search-kbd" aria-hidden="true">/</kbd>
+      </search>
+      <button type="button" class="btn btn-secondary btn-sm" data-barcode-scan-btn="inventory-search" title="Scan medicine barcode with camera">
+        <?= icon('camera', 15) ?><span>Scan</span>
+      </button>
+    </div>
+
     <div class="filter-chips" data-filter-group="inventory-table" role="group" aria-label="Filter by stock status">
       <button type="button" class="chip-btn" data-filter-value="all" aria-pressed="true">All</button>
       <button type="button" class="chip-btn" data-filter-value="healthy" aria-pressed="false">In Stock</button>
-      <button type="button" class="chip-btn" data-filter-value="low" aria-pressed="false">Low (&lt;50)</button>
+      <button type="button" class="chip-btn" data-filter-value="low" aria-pressed="false">Low Stock</button>
       <button type="button" class="chip-btn" data-filter-value="out" aria-pressed="false">Out</button>
     </div>
+
     <div class="toolbar-meta">
       <span data-row-count="inventory-table"><?= count($rows) ?> record<?= count($rows) === 1 ? '' : 's' ?></span>
       <button type="button" class="btn btn-secondary btn-sm" data-export-csv="inventory-table" data-export-name="inventory.csv" data-export-skip-last>
@@ -44,11 +54,11 @@ render_page_start('Medicine Inventory', 'admin', (string)$_SESSION['user'], 'Man
       <thead>
         <tr>
           <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="inventory-table" command="--sort" aria-description="Sortable"><span>ID</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
-          <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="inventory-table" command="--sort" aria-description="Sortable"><span>Medicine Name</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
+          <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="inventory-table" command="--sort" aria-description="Sortable"><span>Medicine &amp; Barcode</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="inventory-table" command="--sort" aria-description="Sortable"><span>Quantity</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="inventory-table" command="--sort" aria-description="Sortable"><span>Category</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="inventory-table" command="--sort" aria-description="Sortable"><span>Unit Price</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
-          <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="inventory-table" command="--sort" aria-description="Sortable"><span>Rack Location</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
+          <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="inventory-table" command="--sort" aria-description="Sortable"><span>Rack</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col">Actions</th>
         </tr>
       </thead>
@@ -58,12 +68,21 @@ render_page_start('Medicine Inventory', 'admin', (string)$_SESSION['user'], 'Man
         <?php else: ?>
           <?php foreach ($rows as $row):
             $qty = (int)$row['med_qty'];
-            $badgeClass = $qty <= 0 ? 'badge-danger' : ($qty < 50 ? 'badge-warning' : 'badge-success');
-            $rowStatus = $qty <= 0 ? 'out' : ($qty < 50 ? 'low' : 'healthy');
+            $minStock = (int)($row['min_stock'] ?? 50);
+            $badgeClass = $qty <= 0 ? 'badge-danger' : ($qty < $minStock ? 'badge-warning' : 'badge-success');
+            $rowStatus = $qty <= 0 ? 'out' : ($qty < $minStock ? 'low' : 'healthy');
           ?>
             <tr data-status="<?= $rowStatus ?>">
               <td class="num" data-value="<?= (int)$row['med_id'] ?>">#<?= (int)$row['med_id'] ?></td>
-              <td><strong><?= e($row['med_name']) ?></strong></td>
+              <td>
+                <strong><?= e($row['med_name']) ?></strong>
+                <?php if ((int)$row['requires_rx'] === 1): ?>
+                  <span class="badge badge-info">Rx</span>
+                <?php endif; ?>
+                <?php if (!empty($row['barcode'])): ?>
+                  <div class="field-hint"><code><?= e($row['barcode']) ?></code></div>
+                <?php endif; ?>
+              </td>
               <td class="num" data-value="<?= $qty ?>"><span class="badge <?= $badgeClass ?>"><?= $qty ?> units</span></td>
               <td><span class="badge badge-neutral"><?= e($row['category']) ?></span></td>
               <td class="num" data-value="<?= (float)$row['med_price'] ?>"><?= e(format_currency($row['med_price'])) ?></td>
