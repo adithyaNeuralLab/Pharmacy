@@ -4,11 +4,54 @@
  * - FEFO (First Expiry, First Out) batch allocation & restoration
  * - Drug interaction & contraindication lookups
  * - Loyalty tier calculation
- * - Safe prescription file upload helper
+ * - Safe prescription file upload helper (with MIME & magic-byte validation)
+ * - Schema compatibility guard for sales.status
  */
 
 /**
+ * Ensure `sales.status` column exists for Draft vs Finalized POS tracking
+ * even when running against an older imported database.
+ */
+function ensure_sales_status_column(mysqli $conn): void
+{
+    if (!empty($_SESSION['schema_sales_status_ok'])) {
+        return;
+    }
+    try {
+        $res = $conn->query("SHOW COLUMNS FROM `sales` LIKE 'status'");
+        if ($res && $res->num_rows === 0) {
+            $conn->query("ALTER TABLE `sales` ADD COLUMN `status` ENUM('Draft', 'Finalized') NOT NULL DEFAULT 'Finalized' AFTER `rx_id`");
+        }
+        if ($res) {
+            $res->free();
+        }
+        $_SESSION['schema_sales_status_ok'] = true;
+    } catch (Throwable $e) {
+        // Ignore if permissions prohibit ALTER; callers should still handle safely.
+    }
+}
+
+/**
+ * Recalculate `sales.total_amt` via stored procedure safely without SQL interpolation.
+ */
+function recalculate_sale_total(mysqli $conn, int $saleId): void
+{
+    if ($saleId <= 0) {
+        return;
+    }
+    $stmt = $conn->prepare('CALL `TOTAL_AMT`(?, @p1)');
+    if ($stmt) {
+        $stmt->bind_param('i', $saleId);
+        $stmt->execute();
+        $stmt->close();
+        while ($conn->more_results() && $conn->next_result()) {
+        }
+    }
+}
+
+/**
  * Allocate stock across non-expired batches ordered by earliest expiry date (FEFO).
+ * Should be called inside an active transaction; uses FOR UPDATE row locks.
  * Returns the primary batch number allocated (or comma-separated list if split).
  */
 function fefo_allocate_stock(mysqli $conn, int $medId, int $qtyNeeded): ?string
@@ -21,7 +64,8 @@ function fefo_allocate_stock(mysqli $conn, int $medId, int $qtyNeeded): ?string
         'SELECT batch_id, batch_no, batch_qty, exp_date
          FROM med_batches
          WHERE med_id = ? AND batch_qty > 0 AND exp_date > CURDATE()
-         ORDER BY exp_date ASC, batch_id ASC'
+         ORDER BY exp_date ASC, batch_id ASC
+         FOR UPDATE'
     );
     if (!$stmt) {
         return null;
@@ -82,7 +126,7 @@ function fefo_restore_stock(mysqli $conn, int $medId, int $qtyToRestore, ?string
     }
 
     $stmtFallback = $conn->prepare(
-        'SELECT batch_id FROM med_batches WHERE med_id = ? ORDER BY exp_date ASC, batch_id ASC LIMIT 1'
+        'SELECT batch_id FROM med_batches WHERE med_id = ? ORDER BY exp_date ASC, batch_id ASC LIMIT 1 FOR UPDATE'
     );
     if ($stmtFallback) {
         $stmtFallback->bind_param('i', $medId);
@@ -177,6 +221,7 @@ function loyalty_tier(int $points): array
 
 /**
  * Safely store an uploaded prescription file (JPG, PNG, WEBP, PDF up to 5 MB).
+ * Validates upload origin, extension, real MIME type (finfo), and image/PDF content signatures.
  * Returns relative file path on success, null if no file was uploaded, or throws RuntimeException on error.
  */
 function save_prescription_upload(array $file): ?string
@@ -187,14 +232,50 @@ function save_prescription_upload(array $file): ?string
     if ($file['error'] !== UPLOAD_ERR_OK) {
         throw new RuntimeException('Prescription file upload failed (error code ' . (int)$file['error'] . ').');
     }
-    if (($file['size'] ?? 0) > 5 * 1024 * 1024) {
-        throw new RuntimeException('Prescription file must be 5 MB or smaller.');
+    $tmpPath = (string)($file['tmp_name'] ?? '');
+    if ($tmpPath === '' || !is_uploaded_file($tmpPath)) {
+        throw new RuntimeException('Invalid file upload source.');
+    }
+    if (($file['size'] ?? 0) <= 0 || ($file['size'] ?? 0) > 5 * 1024 * 1024) {
+        throw new RuntimeException('Prescription file must be between 1 byte and 5 MB.');
     }
 
     $ext = strtolower(pathinfo((string)($file['name'] ?? ''), PATHINFO_EXTENSION));
-    $allowedExt = ['jpg', 'jpeg', 'png', 'webp', 'pdf'];
-    if (!in_array($ext, $allowedExt, true)) {
+    $allowedMap = [
+        'jpg' => 'image/jpeg',
+        'jpeg' => 'image/jpeg',
+        'png' => 'image/png',
+        'webp' => 'image/webp',
+        'pdf' => 'application/pdf',
+    ];
+    if (!isset($allowedMap[$ext])) {
         throw new RuntimeException('Allowed prescription file types: JPG, PNG, WEBP, or PDF.');
+    }
+
+    if (function_exists('finfo_open')) {
+        $finfo = finfo_open(FILEINFO_MIME_TYPE);
+        $detectedMime = $finfo ? finfo_file($finfo, $tmpPath) : false;
+        if ($finfo) {
+            finfo_close($finfo);
+        }
+        if ($detectedMime !== $allowedMap[$ext]) {
+            throw new RuntimeException('Uploaded file content does not match its declared file extension.');
+        }
+    }
+
+    if ($ext === 'pdf') {
+        $fh = fopen($tmpPath, 'rb');
+        $header = $fh ? fread($fh, 5) : '';
+        if ($fh) {
+            fclose($fh);
+        }
+        if ($header !== '%PDF-') {
+            throw new RuntimeException('Uploaded PDF file is invalid or corrupted.');
+        }
+    } else {
+        if (@getimagesize($tmpPath) === false) {
+            throw new RuntimeException('Uploaded image file is invalid or corrupted.');
+        }
     }
 
     $uploadDir = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'uploads' . DIRECTORY_SEPARATOR . 'prescriptions';
@@ -202,9 +283,9 @@ function save_prescription_upload(array $file): ?string
         throw new RuntimeException('Could not initialize prescription uploads directory.');
     }
 
-    $filename = 'rx_' . date('Ymd_His') . '_' . bin2hex(random_bytes(6)) . '.' . $ext;
+    $filename = 'rx_' . date('Ymd_His') . '_' . bin2hex(random_bytes(8)) . '.' . $ext;
     $destPath = $uploadDir . DIRECTORY_SEPARATOR . $filename;
-    if (!move_uploaded_file($file['tmp_name'], $destPath)) {
+    if (!move_uploaded_file($tmpPath, $destPath)) {
         throw new RuntimeException('Could not save uploaded prescription file.');
     }
 

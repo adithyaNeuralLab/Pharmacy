@@ -277,7 +277,13 @@ function initCsvExports() {
       if (!table) return;
 
       const skipLastCol = btn.hasAttribute('data-export-skip-last');
-      const escapeCsv = (val) => `"${String(val).replace(/"/g, '""')}"`;
+      const escapeCsv = (val) => {
+        let s = String(val);
+        if (/^[=+\-@\t\r]/.test(s) && !/^-\d+(\.\d+)?$/.test(s)) {
+          s = "'" + s;
+        }
+        return `"${s.replace(/"/g, '""')}"`;
+      };
 
       const lines = [];
       const headCells = [...(table.tHead?.rows[0]?.cells || [])];

@@ -29,10 +29,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!verify_csrf()) {
         $error = 'Security check failed. Please try again.';
     } elseif (isset($_POST['add_item'])) {
+        $stmtCheck = $conn->prepare('SELECT status FROM purchase_orders WHERE po_id = ? LIMIT 1');
+        $stmtCheck->bind_param('i', $poId);
+        $stmtCheck->execute();
+        $poCheck = $stmtCheck->get_result()->fetch_assoc();
+        $stmtCheck->close();
+
         $medId = (int)($_POST['med_id'] ?? 0);
         $qty = (int)($_POST['ordered_qty'] ?? 0);
         $unitCost = (float)($_POST['unit_cost'] ?? 0);
-        if ($medId <= 0 || $qty <= 0 || $unitCost < 0) {
+        if (!$poCheck || !in_array($poCheck['status'], ['Draft', 'Ordered'], true)) {
+            $error = 'Items can only be added to Draft or Ordered Purchase Orders.';
+        } elseif ($medId <= 0 || $qty <= 0 || $unitCost < 0) {
             $error = 'Select a medicine with valid quantity and unit cost.';
         } else {
             $stmt = $conn->prepare('INSERT INTO purchase_order_items (po_id, med_id, ordered_qty, unit_cost) VALUES (?, ?, ?, ?)');
@@ -44,14 +52,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             redirect_with_flash('po-view.php?id=' . $poId, 'success', 'Line item added to PO #' . $poId . '.');
         }
     } elseif (isset($_POST['remove_item_id'])) {
-        $itemId = (int)$_POST['remove_item_id'];
-        $stmt = $conn->prepare('DELETE FROM purchase_order_items WHERE po_item_id = ? AND po_id = ?');
-        $stmt->bind_param('ii', $itemId, $poId);
-        $stmt->execute();
-        $stmt->close();
-        recalculate_po_total($conn, $poId);
-        $conn->close();
-        redirect_with_flash('po-view.php?id=' . $poId, 'success', 'Line item removed from PO #' . $poId . '.');
+        $stmtCheck = $conn->prepare('SELECT status FROM purchase_orders WHERE po_id = ? LIMIT 1');
+        $stmtCheck->bind_param('i', $poId);
+        $stmtCheck->execute();
+        $poCheck = $stmtCheck->get_result()->fetch_assoc();
+        $stmtCheck->close();
+
+        if (!$poCheck || !in_array($poCheck['status'], ['Draft', 'Ordered'], true)) {
+            $error = 'Items cannot be removed from a Received or Cancelled Purchase Order.';
+        } else {
+            $itemId = (int)$_POST['remove_item_id'];
+            $stmt = $conn->prepare('DELETE FROM purchase_order_items WHERE po_item_id = ? AND po_id = ?');
+            $stmt->bind_param('ii', $itemId, $poId);
+            $stmt->execute();
+            $stmt->close();
+            recalculate_po_total($conn, $poId);
+            $conn->close();
+            redirect_with_flash('po-view.php?id=' . $poId, 'success', 'Line item removed from PO #' . $poId . '.');
+        }
     } elseif (isset($_POST['set_status'])) {
         $newStatus = $_POST['set_status'];
         if (in_array($newStatus, ['Ordered', 'Cancelled'], true)) {
@@ -104,8 +122,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $batchNo = trim($batchInputs[$itemId] ?? '') ?: ('PO' . $poId . '-' . $medId . '-' . ($idx + 1));
                         $mfgDate = trim($mfgInputs[$itemId] ?? '') ?: $today;
                         $expDate = trim($expInputs[$itemId] ?? '') ?: date('Y-m-d', strtotime('+365 days'));
-                        if ($expDate <= $mfgDate) {
-                            throw new RuntimeException('Expiry date must be after manufacturing date for all items.');
+                        if (!valid_iso_date($mfgDate) || !valid_iso_date($expDate) || $expDate <= $mfgDate) {
+                            throw new RuntimeException('Valid manufacturing and expiry dates (expiry > mfg) are required for all items.');
                         }
 
                         $updPoi = $conn->prepare('UPDATE purchase_order_items SET batch_no = ?, mfg_date = ?, exp_date = ? WHERE po_item_id = ?');

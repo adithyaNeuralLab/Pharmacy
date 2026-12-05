@@ -18,3 +18,4 @@ node_modules/
 # User-uploaded prescriptions
 uploads/prescriptions/*
 !uploads/prescriptions/.gitkeep
+!uploads/prescriptions/.htaccess

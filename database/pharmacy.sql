@@ -234,6 +234,7 @@ CREATE TABLE `sales` (
   `points_redeemed` INT NOT NULL DEFAULT 0,
   `points_earned` INT NOT NULL DEFAULT 0,
   `rx_id` INT DEFAULT NULL,
+  `status` ENUM('Draft', 'Finalized') NOT NULL DEFAULT 'Draft',
   `e_id` INT NOT NULL,
   PRIMARY KEY (`sale_id`),
   KEY `idx_sales_date` (`s_date`),
@@ -509,11 +510,11 @@ INSERT INTO `employee` (`e_id`, `e_fname`, `e_lname`, `bdate`, `e_age`, `e_sex`,
 (3, 'Rohan', 'Shetty', '1993-11-04', 32, 'Male', 'Pharmacist', '2023-06-01', 36000.00, '9876543211', 'rohan.shetty@pharmacia.local', 'Balmatta, Mangalore');
 
 INSERT INTO `admin` (`id`, `a_username`, `a_password`) VALUES
-(1, 'admin', 'admin123');
+(1, 'admin', '$2y$12$JWY0oZqzve9eWTTaTbOIhO52trDicFWybF1UWQsq08tdtN4FfrDuq');
 
 INSERT INTO `emplogin` (`e_id`, `e_username`, `e_pass`) VALUES
-(2, 'pharmacist', 'pharma123'),
-(3, 'rohan', 'rohan123');
+(2, 'pharmacist', '$2y$12$TcXo8YmMvy8TovRj4Ox8xuE8ATs1gt1mtCpC5vAKRYsYAx7Od6TaC'),
+(3, 'rohan', '$2y$12$q.7lCZMgtnaVcFY1c5LEM..GZQ9wgeovArxFC7lfmLRVxlL4wcjZi');
 
 INSERT INTO `meds` (`med_id`, `med_name`, `med_qty`, `category`, `med_price`, `location_rack`, `barcode`, `min_stock`, `reorder_qty`, `composition`, `contraindications`, `requires_rx`) VALUES
 (101, 'Paracetamol 500mg', 240, 'Tablet', 18.50, 'Rack A-1', '8901010001015', 50, 150, 'Acetaminophen (Paracetamol) 500mg', 'Severe hepatic impairment, chronic alcohol dependency', 0),
@@ -574,10 +575,10 @@ INSERT INTO `prescriptions` (`rx_id`, `c_id`, `doctor_name`, `rx_date`, `notes`,
 (2, 402, 'Dr. Shreya Kamath', CURDATE(), 'Azithromycin 500mg OD x 3 days + Omeprazole 20mg', 'Pending', NULL, NULL);
 
 DROP TRIGGER IF EXISTS `trg_sales_items_after_insert`;
-INSERT INTO `sales` (`sale_id`, `c_id`, `s_date`, `s_time`, `total_amt`, `discount_amt`, `points_redeemed`, `points_earned`, `e_id`) VALUES
-(1, 401, DATE_SUB(CURDATE(), INTERVAL 5 DAY), '10:15:00', 261.00, 0.00, 0, 26, 2),
-(2, 402, DATE_SUB(CURDATE(), INTERVAL 2 DAY), '15:40:00', 224.00, 0.00, 0, 22, 1),
-(3, 403, CURDATE(), '09:30:00', 190.00, 0.00, 0, 19, 2);
+INSERT INTO `sales` (`sale_id`, `c_id`, `s_date`, `s_time`, `total_amt`, `discount_amt`, `points_redeemed`, `points_earned`, `status`, `e_id`) VALUES
+(1, 401, DATE_SUB(CURDATE(), INTERVAL 5 DAY), '10:15:00', 261.00, 0.00, 0, 26, 'Finalized', 2),
+(2, 402, DATE_SUB(CURDATE(), INTERVAL 2 DAY), '15:40:00', 224.00, 0.00, 0, 22, 'Finalized', 1),
+(3, 403, CURDATE(), '09:30:00', 190.00, 0.00, 0, 19, 'Finalized', 2);
 
 INSERT INTO `sales_items` (`sale_id`, `med_id`, `sale_qty`, `tot_price`, `batch_no`) VALUES
 (1, 101, 2, 37.00, 'BCH-101A'),

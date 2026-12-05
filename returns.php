@@ -37,6 +37,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 $conn->begin_transaction();
                 try {
+                    $stmtMedLock = $conn->prepare('SELECT med_qty FROM meds WHERE med_id = ? LIMIT 1 FOR UPDATE');
+                    $stmtMedLock->bind_param('i', $medId);
+                    $stmtMedLock->execute();
+                    $medLock = $stmtMedLock->get_result()->fetch_assoc();
+                    $stmtMedLock->close();
+
+                    if (!$medLock) {
+                        throw new RuntimeException('Selected medicine was not found.');
+                    }
+                    if ($returnType === 'Supplier' && $qty > (int)$medLock['med_qty']) {
+                        throw new RuntimeException('Return quantity exceeds available medicine stock (' . (int)$medLock['med_qty'] . ').');
+                    }
+                    if ($saleParam !== null) {
+                        $stmtSaleCheck = $conn->prepare('SELECT sale_id FROM sales WHERE sale_id = ? LIMIT 1');
+                        $stmtSaleCheck->bind_param('i', $saleParam);
+                        $stmtSaleCheck->execute();
+                        $saleExists = $stmtSaleCheck->get_result()->fetch_assoc();
+                        $stmtSaleCheck->close();
+                        if (!$saleExists) {
+                            throw new RuntimeException('Referenced Sale #' . $saleParam . ' does not exist.');
+                        }
+                    }
+
                     $stmt = $conn->prepare(
                         'INSERT INTO returns (return_type, sale_id, sup_id, med_id, batch_no, return_qty, refund_amount, reason, refund_status, return_date, processed_by)
                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
@@ -82,7 +105,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     redirect_with_flash('returns.php', 'success', $returnType . ' return recorded successfully.');
                 } catch (Throwable $e) {
                     $conn->rollback();
-                    $error = 'Could not record return. Verify sale/supplier/medicine references.';
+                    $error = $e instanceof RuntimeException ? $e->getMessage() : 'Could not record return. Verify sale/supplier/medicine references.';
                 }
             }
         }

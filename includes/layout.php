@@ -326,10 +326,13 @@ function render_page_start(string $title, string $role, string $userLabel, strin
             <span class="theme-icon-sun"><?= icon('sun', 18) ?></span>
             <span class="theme-icon-moon"><?= icon('moon', 18) ?></span>
           </button>
-          <a href="<?= e($logoutHref) ?>" class="btn btn-ghost btn-sm logout-btn">
-            <?= icon('logout', 16) ?>
-            <span>Logout</span>
-          </a>
+          <form method="post" action="<?= e($logoutHref) ?>" style="display:inline;">
+            <?= csrf_field() ?>
+            <button type="submit" class="btn btn-ghost btn-sm logout-btn">
+              <?= icon('logout', 16) ?>
+              <span>Logout</span>
+            </button>
+          </form>
         </div>
       </header>
 

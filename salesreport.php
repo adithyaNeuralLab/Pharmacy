@@ -15,7 +15,9 @@ $purchases = [];
 $sales = [];
 
 if ($start !== '' && $end !== '') {
-    if ($start > $end) {
+    if (!valid_iso_date($start) || !valid_iso_date($end)) {
+        $error = 'Please enter valid start and end dates (YYYY-MM-DD).';
+    } elseif ($start > $end) {
         $error = 'Start date cannot be later than end date.';
     } else {
         $stmtP = $conn->prepare('SELECT P_AMT(?, ?) AS PAMT');

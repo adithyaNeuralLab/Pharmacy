@@ -8,7 +8,7 @@ $ename = get_pharmacist_name($conn);
 $eid = (int)$_SESSION['user'];
 
 $medCount = (int)($conn->query('SELECT COUNT(*) AS c FROM meds')->fetch_assoc()['c'] ?? 0);
-$lowStockCount = (int)($conn->query('SELECT COUNT(*) AS c FROM meds WHERE med_qty < 50')->fetch_assoc()['c'] ?? 0);
+$lowStockCount = (int)($conn->query('SELECT COUNT(*) AS c FROM meds WHERE med_qty < min_stock')->fetch_assoc()['c'] ?? 0);
 $customerCount = (int)($conn->query('SELECT COUNT(*) AS c FROM customer')->fetch_assoc()['c'] ?? 0);
 
 $stmtSales = $conn->prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(total_amt), 0) AS rev FROM sales WHERE e_id = ?');

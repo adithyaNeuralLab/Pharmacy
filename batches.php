@@ -21,8 +21,8 @@ if ($isAdmin && $_SERVER['REQUEST_METHOD'] === 'POST') {
         $qty = (int)($_POST['batch_qty'] ?? 0);
         $unitCost = (float)($_POST['unit_cost'] ?? 0);
 
-        if ($medId <= 0 || $batchNo === '' || $mfgDate === '' || $expDate === '' || $qty <= 0 || $unitCost < 0) {
-            $error = 'Please fill in all required batch fields with positive quantity.';
+        if ($medId <= 0 || $batchNo === '' || !valid_iso_date($mfgDate) || !valid_iso_date($expDate) || $qty <= 0 || $unitCost < 0) {
+            $error = 'Please fill in all required batch fields with valid dates and positive quantity.';
         } elseif ($expDate <= $mfgDate) {
             $error = 'Expiry date must be later than manufacturing date.';
         } else {
@@ -53,15 +53,18 @@ if ($isAdmin && $_SERVER['REQUEST_METHOD'] === 'POST') {
     } elseif (isset($_POST['delete_batch_id'])) {
         $bid = (int)$_POST['delete_batch_id'];
         if ($bid > 0) {
-            $stmtGet = $conn->prepare('SELECT med_id, batch_no, batch_qty FROM med_batches WHERE batch_id = ? LIMIT 1');
-            $stmtGet->bind_param('i', $bid);
-            $stmtGet->execute();
-            $bRow = $stmtGet->get_result()->fetch_assoc();
-            $stmtGet->close();
+            $conn->begin_transaction();
+            try {
+                $stmtGet = $conn->prepare('SELECT med_id, batch_no, batch_qty FROM med_batches WHERE batch_id = ? LIMIT 1 FOR UPDATE');
+                $stmtGet->bind_param('i', $bid);
+                $stmtGet->execute();
+                $bRow = $stmtGet->get_result()->fetch_assoc();
+                $stmtGet->close();
 
-            if ($bRow) {
-                $conn->begin_transaction();
-                try {
+                if (!$bRow) {
+                    $conn->rollback();
+                    $error = 'Batch record not found.';
+                } else {
                     $del = $conn->prepare('DELETE FROM med_batches WHERE batch_id = ?');
                     $del->bind_param('i', $bid);
                     $del->execute();
@@ -77,10 +80,10 @@ if ($isAdmin && $_SERVER['REQUEST_METHOD'] === 'POST') {
                     $conn->commit();
                     $conn->close();
                     redirect_with_flash('batches.php', 'success', 'Batch "' . $bRow['batch_no'] . '" removed and stock adjusted.');
-                } catch (Throwable $e) {
-                    $conn->rollback();
-                    $error = 'Could not remove batch record.';
                 }
+            } catch (Throwable $e) {
+                $conn->rollback();
+                $error = 'Could not remove batch record.';
             }
         }
     }

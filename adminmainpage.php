@@ -8,7 +8,7 @@ require_admin();
 // Dashboard KPIs
 $medCount = (int)($conn->query('SELECT COUNT(*) AS c FROM meds')->fetch_assoc()['c'] ?? 0);
 $totalUnits = (int)($conn->query('SELECT COALESCE(SUM(med_qty), 0) AS s FROM meds')->fetch_assoc()['s'] ?? 0);
-$lowStockCount = (int)($conn->query('SELECT COUNT(*) AS c FROM meds WHERE med_qty < 50')->fetch_assoc()['c'] ?? 0);
+$lowStockCount = (int)($conn->query('SELECT COUNT(*) AS c FROM meds WHERE med_qty < min_stock')->fetch_assoc()['c'] ?? 0);
 $expiringCount = (int)($conn->query('SELECT COUNT(*) AS c FROM purchase WHERE exp_date <= DATE_ADD(CURDATE(), INTERVAL 6 MONTH)')->fetch_assoc()['c'] ?? 0);
 $totalRevenue = (float)($conn->query('SELECT COALESCE(SUM(total_amt), 0) AS s FROM sales')->fetch_assoc()['s'] ?? 0);
 $customerCount = (int)($conn->query('SELECT COUNT(*) AS c FROM customer')->fetch_assoc()['c'] ?? 0);
@@ -57,7 +57,7 @@ foreach ($categoryStats as $cs) {
 
 // Low stock preview
 $lowStockRows = [];
-$resLow = $conn->query('SELECT med_id, med_name, med_qty, category, location_rack FROM meds WHERE med_qty < 50 ORDER BY med_qty ASC LIMIT 5');
+$resLow = $conn->query('SELECT med_id, med_name, med_qty, category, location_rack FROM meds WHERE med_qty < min_stock ORDER BY med_qty ASC LIMIT 5');
 if ($resLow) {
     while ($r = $resLow->fetch_assoc()) {
         $lowStockRows[] = $r;
@@ -106,7 +106,7 @@ render_page_start('Admin Dashboard', 'admin', (string)$_SESSION['user'], 'Overvi
     <div>
       <div class="kpi-label">Low Stock Alerts</div>
       <div class="kpi-value"><?= $lowStockCount ?></div>
-      <div class="kpi-sub">Medicines below 50 units</div>
+      <div class="kpi-sub">Medicines below minimum stock</div>
     </div>
     <span class="kpi-icon is-warning"><?= icon('alert', 22) ?></span>
   </a>

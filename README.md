@@ -32,7 +32,7 @@ A modern, responsive **Pharmacy & Drug Database Management System (DBMS)** built
 - **Clean Sectioned Navigation & Dark Mode**: Single-click sectioned sidebar on desktop, slide-over drawer on mobile/tablet, system-aware light/dark theme (`color-scheme` + `localStorage` persistence) across both portals and login screens, plus 1-click demo credential fill.
 - **Interactive Data Tables**: Instant client-side search filtering (`/` keyboard shortcut), status filter chips, sortable columns (`Intl.Collator` + numeric sorting), and CSV export of visible rows.
 - **Accessible Native Modals & Print Receipts**: `<dialog>` modals for destructive confirmations and camera barcode scanning, plus clean `@media print` receipts and PO layouts.
-- **Database Integrity & Security**: Prepared statements (`mysqli`), CSRF protection across mutations, HTML output escaping, transactional stock/batch updates, role-guarded sessions, and MySQL triggers/stored routines.
+- **Database Integrity & Security**: Bcrypt password hashing (`password_hash`/`password_verify` with transparent legacy migration), prepared statements (`mysqli`), CSRF protection across login/logout/mutations, login brute-force rate limiting, strict MIME + magic-byte upload validation with authenticated prescription streaming (`prescription-file.php`), `HttpOnly` + `SameSite=Lax` cookies, HTTP security headers (`CSP`, `X-Frame-Options`, `X-Content-Type-Options`), transactional `FOR UPDATE` stock/FEFO locking, finalized-invoice immutability & RBAC/IDOR isolation, and CSV formula injection sanitization.
 
 ---
 
@@ -56,13 +56,25 @@ PHARMACY/
 ├── database/
 │   └── pharmacy.sql          # Full MySQL schema, triggers, stored procedures, functions & seed data
 ├── includes/
-│   ├── auth.php              # Session guards, CSRF tokens, flash messages, formatting helpers
+│   ├── auth.php              # Session/cookie security, headers, rate limiter, CSRF tokens, password & formatting helpers
 │   ├── icons.php             # Inline SVG icon helper
 │   ├── layout.php            # Shared page shell, sectioned sidebar navigation, topbar
-│   ├── pharmacy_helpers.php  # FEFO allocation/restoration, interaction checks, loyalty tiers, Rx uploads
+│   ├── pharmacy_helpers.php  # FEFO allocation/restoration, interaction checks, loyalty tiers, validated Rx uploads
 │   └── footer.php            # Shared footer, delete confirmation & camera barcode scanner <dialog>s
-├── uploads/prescriptions/    # Uploaded digital prescriptions (gitignored except .gitkeep)
-├── config.php                # MySQL connection (supports env vars or XAMPP defaults)
+├── installer/
+│   ├── Pharmacia-Setup.exe   # Standalone Windows GUI/CLI installer (embeds app + launcher)
+│   ├── PharmaciaSetup.cs     # C# source for standalone installer & uninstaller
+│   ├── PharmaciaLauncher.cs  # C# source for desktop runtime launcher (MariaDB + PHP)
+│   ├── build-installer.ps1   # Reproducible build script for Pharmacia-Setup.exe
+│   └── README.md             # Installer usage, silent CLI flags & offline cache guide
+├── tests/
+│   └── run_tests.py          # Automated PHP lint, security & end-to-end integration test suite
+├── uploads/
+│   ├── .htaccess             # Blocks direct web access & script execution
+│   └── prescriptions/        # Uploaded digital prescriptions (protected by .htaccess, served via prescription-file.php)
+├── config.php                # MySQL connection (supports .env, env vars, or XAMPP defaults)
+├── router.php                # Security router for standalone PHP built-in server
+├── prescription-file.php     # Authenticated, path-traversal-safe prescription file streamer
 ├── index.php                 # Entry redirect to login/dashboard
 ├── mainpage.php              # Admin login portal
 ├── mainpage1.php             # Pharmacist login portal
@@ -111,19 +123,45 @@ PHARMACY/
 
 ---
 
-## Local Setup (XAMPP / WAMP / Laragon)
+## Standalone Windows Installer (Recommended — No XAMPP Required)
+
+A self-contained Windows installation folder is included in [`installer/`](installer/):
+
+1. Download **`installer/Pharmacia-Setup.exe`** directly from this repository (or clone the repo and run `.\installer\Pharmacia-Setup.exe`).
+2. Double-click **`Pharmacia-Setup.exe`** and choose:
+   - **Standalone Portable Edition (Recommended)**: Extracts Pharmacia to `%LOCALAPPDATA%\Pharmacia`, automatically downloads and configures portable **PHP 8.x** and **MariaDB 11.4 LTS**, initializes and seeds `database/pharmacy.sql`, creates **`Pharmacia-Launcher.exe`**, Desktop & Start Menu shortcuts (**Pharmacia DBMS**), and a Windows uninstaller (`Uninstall-Pharmacia.exe`).
+   - **XAMPP / Existing Web Server**: Copies the app to `C:\xampp\htdocs\PHARMACY` (or a custom webroot), imports `database/pharmacy.sql` if XAMPP MySQL is running, and creates a browser shortcut.
+3. Click **Pharmacia DBMS** on your Desktop to start the local database & web server and open the portal in your browser.
+
+Silent CLI installation & rebuild instructions are documented in [`installer/README.md`](installer/README.md).
+
+---
+
+## Manual Local Setup (XAMPP / WAMP / Laragon)
 
 1. **Clone or copy** this repository into your web server root (for example `C:\xampp\htdocs\PHARMACY`).
 2. **Start Apache and MySQL** from the XAMPP/WAMP/Laragon control panel.
 3. **Import the database**:
    - Open **phpMyAdmin** (`http://localhost/phpmyadmin`).
    - Click **Import**, select `database/pharmacy.sql`, and run it (creates the `pharmacy` database, tables, triggers, routines, and sample seed data).
-   - *Note*: If upgrading from an older version, re-import `database/pharmacy.sql` so all new tables (`med_batches`, `purchase_orders`, `prescriptions`, `drug_interactions`, `returns`, `loyalty_transactions`) and columns are created.
+   - *Note*: If upgrading from an older version, re-import `database/pharmacy.sql` (or let `ensure_sales_status_column()` auto-migrate `sales.status`, and legacy plaintext passwords auto-upgrade to bcrypt on first login).
 4. **Configure connection (optional)**:
-   - Default `config.php` connects to `localhost`, user `root`, empty password `""`, database `pharmacy`.
-   - Override via environment variables (`DB_HOST`, `DB_USER`, `DB_PASS`, `DB_NAME`, `DB_PORT`) or edit `config.php`.
+   - Default `config.php` connects to `127.0.0.1`, user `root`, empty password `""`, database `pharmacy`.
+   - Override via `.env`, environment variables (`DB_HOST`, `DB_USER`, `DB_PASS`, `DB_NAME`, `DB_PORT`), or edit `config.php`.
 5. **Open in browser**:
    - Navigate to `http://localhost/PHARMACY/` (or `http://localhost/PHARMACY/mainpage.php`).
+
+---
+
+## Testing & Security Verification
+
+Run the automated PHP lint, security, and end-to-end integration test suite in [`tests/run_tests.py`](tests/run_tests.py) against a live MySQL/MariaDB + PHP 8 environment:
+
+```powershell
+python tests/run_tests.py
+```
+
+The test suite verifies PHP syntax across all 58 PHP files, security headers & cookie flags, router blocking of sensitive files, CSRF enforcement (login, logout, and mutations), login rate limiting, bcrypt & legacy password migration, prescription upload MIME/magic-byte validation & authenticated download, XSS escaping, SQL injection resistance, FEFO batch allocation, loyalty earn/redeem, finalized-invoice immutability, Purchase Order locking, and Pharmacist RBAC/IDOR isolation.
 
 ---
 

@@ -21,20 +21,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $usernameValue = trim($_POST['uname'] ?? '');
         $password = $_POST['pwd'] ?? '';
 
-        if ($usernameValue === '' || $password === '') {
+        if (!verify_csrf()) {
+            $error = 'Security check failed. Please refresh the page and try again.';
+        } elseif (($rateMsg = check_login_rate_limit('admin')) !== null) {
+            $error = $rateMsg;
+        } elseif ($usernameValue === '' || $password === '') {
             $error = 'Please enter both username and password.';
         } else {
-            $stmt = $conn->prepare('SELECT id, a_username FROM admin WHERE a_username = ? AND a_password = ? LIMIT 1');
-            $stmt->bind_param('ss', $usernameValue, $password);
+            $stmt = $conn->prepare('SELECT id, a_username, a_password FROM admin WHERE a_username = ? LIMIT 1');
+            $stmt->bind_param('s', $usernameValue);
             $stmt->execute();
             $res = $stmt->get_result();
             $row = $res->fetch_assoc();
             $stmt->close();
 
-            if (!$row) {
+            $check = $row ? verify_user_password($password, (string)$row['a_password']) : ['valid' => false, 'needs_rehash' => false];
+            if (!$row || !$check['valid']) {
+                record_login_failure('admin');
                 $error = 'Invalid administrator username or password.';
             } else {
+                if ($check['needs_rehash']) {
+                    $newHash = password_hash($password, PASSWORD_DEFAULT);
+                    $updHash = $conn->prepare('UPDATE admin SET a_password = ? WHERE id = ?');
+                    if ($updHash) {
+                        $aid = (int)$row['id'];
+                        $updHash->bind_param('si', $newHash, $aid);
+                        $updHash->execute();
+                        $updHash->close();
+                    }
+                }
+                clear_login_failures('admin');
                 session_regenerate_id(true);
+                rotate_csrf_token();
                 $_SESSION['user'] = $row['a_username'];
                 $_SESSION['admin_id'] = (int)$row['id'];
                 $_SESSION['role'] = 'admin';
@@ -113,6 +131,7 @@ $flash = get_flash();
         <?php endif; ?>
 
         <form method="post" action="mainpage.php" data-validate>
+          <?= csrf_field() ?>
           <div class="form-field" style="margin-block-end: 1rem;">
             <label for="uname">Username <span class="req" aria-hidden="true">*</span></label>
             <input type="text" id="uname" name="uname" value="<?= e($usernameValue) ?>" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" required autofocus>

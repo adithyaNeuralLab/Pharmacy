@@ -5,6 +5,7 @@ require_once __DIR__ . '/includes/layout.php';
 require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_admin();
+ensure_sales_status_column($conn);
 
 $error = '';
 $successMsg = '';
@@ -44,16 +45,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['custadd'])) {
         if ($cid <= 0) {
             $error = 'Please select a valid customer to start a sale.';
         } else {
-            $stmtIns = $conn->prepare('INSERT INTO sales (c_id, rx_id, e_id) VALUES (?, ?, ?)');
-            $stmtIns->bind_param('iii', $cid, $rxParam, $eid);
-            if ($stmtIns->execute()) {
-                $sid = (int)$conn->insert_id;
-                $_SESSION['active_admin_sale_id'] = $sid;
-                $successMsg = 'Started new order #' . $sid . ($rxParam ? ' (linked to Rx #' . $rxParam . ')' : '') . '. Now select or scan medicines.';
-            } else {
-                $error = 'Could not create sale for the selected customer.';
+            $stmtCust = $conn->prepare('SELECT c_id FROM customer WHERE c_id = ? LIMIT 1');
+            $stmtCust->bind_param('i', $cid);
+            $stmtCust->execute();
+            $custExists = $stmtCust->get_result()->fetch_assoc();
+            $stmtCust->close();
+
+            $rxValid = true;
+            if ($rxParam !== null) {
+                $stmtRx = $conn->prepare("SELECT rx_id FROM prescriptions WHERE rx_id = ? AND c_id = ? AND status = 'Verified' LIMIT 1");
+                $stmtRx->bind_param('ii', $rxParam, $cid);
+                $stmtRx->execute();
+                $rxValid = (bool)$stmtRx->get_result()->fetch_assoc();
+                $stmtRx->close();
             }
-            $stmtIns->close();
+
+            if (!$custExists) {
+                $error = 'Selected customer was not found.';
+            } elseif (!$rxValid) {
+                $error = 'Selected prescription is invalid, not verified, or belongs to a different customer.';
+            } else {
+                $stmtIns = $conn->prepare("INSERT INTO sales (c_id, rx_id, status, e_id) VALUES (?, ?, 'Draft', ?)");
+                $stmtIns->bind_param('iii', $cid, $rxParam, $eid);
+                if ($stmtIns->execute()) {
+                    $sid = (int)$conn->insert_id;
+                    $_SESSION['active_admin_sale_id'] = $sid;
+                    $successMsg = 'Started new order #' . $sid . ($rxParam ? ' (linked to Rx #' . $rxParam . ')' : '') . '. Now select or scan medicines.';
+                } else {
+                    $error = 'Could not create sale for the selected customer.';
+                }
+                $stmtIns->close();
+            }
         }
     }
 }
@@ -68,28 +90,46 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
         $mid = (int)($_POST['medid'] ?? $_POST['med'] ?? 0);
         $qty = (int)($_POST['mcqty'] ?? 0);
 
-        $stmtMed = $conn->prepare('SELECT med_id, med_name, med_qty, med_price FROM meds WHERE med_id = ? LIMIT 1');
-        $stmtMed->bind_param('i', $mid);
-        $stmtMed->execute();
-        $medData = $stmtMed->get_result()->fetch_assoc();
-        $stmtMed->close();
-
-        if (!$medData) {
-            $error = 'Please select a valid medicine.';
-        } elseif ($qty <= 0 || $qty > (int)$medData['med_qty']) {
-            $error = 'Invalid quantity. Available stock for ' . $medData['med_name'] . ' is ' . (int)$medData['med_qty'] . '.';
+        if ($mid <= 0 || $qty <= 0) {
+            $error = 'Please select a medicine and enter a positive quantity.';
         } else {
-            $stmtEx = $conn->prepare('SELECT sale_qty, tot_price, batch_no FROM sales_items WHERE sale_id = ? AND med_id = ? LIMIT 1');
-            $stmtEx->bind_param('ii', $sid, $mid);
-            $stmtEx->execute();
-            $existing = $stmtEx->get_result()->fetch_assoc();
-            $stmtEx->close();
-
-            $newQty = $qty + (int)($existing['sale_qty'] ?? 0);
-            $newTot = round((float)$medData['med_price'] * $newQty, 2);
-
             $conn->begin_transaction();
             try {
+                $stmtSaleLock = $conn->prepare('SELECT sale_id, status FROM sales WHERE sale_id = ? LIMIT 1 FOR UPDATE');
+                $stmtSaleLock->bind_param('i', $sid);
+                $stmtSaleLock->execute();
+                $saleRow = $stmtSaleLock->get_result()->fetch_assoc();
+                $stmtSaleLock->close();
+
+                if (!$saleRow) {
+                    throw new RuntimeException('Order #' . $sid . ' was not found.');
+                }
+                if (($saleRow['status'] ?? 'Finalized') === 'Finalized') {
+                    throw new RuntimeException('Order #' . $sid . ' is finalized and locked. Start a new sale or use Returns & Refunds.');
+                }
+
+                $stmtMed = $conn->prepare('SELECT med_id, med_name, med_qty, med_price FROM meds WHERE med_id = ? LIMIT 1 FOR UPDATE');
+                $stmtMed->bind_param('i', $mid);
+                $stmtMed->execute();
+                $medData = $stmtMed->get_result()->fetch_assoc();
+                $stmtMed->close();
+
+                if (!$medData) {
+                    throw new RuntimeException('Please select a valid medicine.');
+                }
+                if ($qty > (int)$medData['med_qty']) {
+                    throw new RuntimeException('Invalid quantity. Available stock for ' . $medData['med_name'] . ' is ' . (int)$medData['med_qty'] . '.');
+                }
+
+                $stmtEx = $conn->prepare('SELECT sale_qty, tot_price, batch_no FROM sales_items WHERE sale_id = ? AND med_id = ? LIMIT 1 FOR UPDATE');
+                $stmtEx->bind_param('ii', $sid, $mid);
+                $stmtEx->execute();
+                $existing = $stmtEx->get_result()->fetch_assoc();
+                $stmtEx->close();
+
+                $newQty = $qty + (int)($existing['sale_qty'] ?? 0);
+                $newTot = round((float)$medData['med_price'] * $newQty, 2);
+
                 if ($existing) {
                     $stmtDel = $conn->prepare('DELETE FROM sales_items WHERE sale_id = ? AND med_id = ?');
                     $stmtDel->bind_param('ii', $sid, $mid);
@@ -104,13 +144,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
                 $stmtItem->close();
                 $conn->commit();
 
-                $conn->query("SET @p0 = $sid");
-                $conn->query('CALL `TOTAL_AMT`(@p0, @p1)');
+                recalculate_sale_total($conn, $sid);
                 $batchNote = $allocatedBatch ? (' (FEFO Batch: ' . $allocatedBatch . ')') : '';
                 $successMsg = 'Added ' . $qty . ' × ' . $medData['med_name'] . ' to Order #' . $sid . $batchNote . '.';
             } catch (Throwable $e) {
                 $conn->rollback();
-                $error = 'Could not add medicine to order.';
+                $error = $e instanceof RuntimeException ? $e->getMessage() : 'Could not add medicine to order.';
             }
         }
     }
@@ -124,52 +163,63 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['step_qty']) && $sid >
         $mid = (int)($_POST['mid'] ?? 0);
         $delta = (int)($_POST['delta'] ?? 0);
         if ($mid > 0 && ($delta === 1 || $delta === -1)) {
-            $stmtEx = $conn->prepare('SELECT sale_qty, batch_no FROM sales_items WHERE sale_id = ? AND med_id = ? LIMIT 1');
-            $stmtEx->bind_param('ii', $sid, $mid);
-            $stmtEx->execute();
-            $existing = $stmtEx->get_result()->fetch_assoc();
-            $stmtEx->close();
+            $conn->begin_transaction();
+            try {
+                $stmtSaleLock = $conn->prepare('SELECT status FROM sales WHERE sale_id = ? LIMIT 1 FOR UPDATE');
+                $stmtSaleLock->bind_param('i', $sid);
+                $stmtSaleLock->execute();
+                $saleRow = $stmtSaleLock->get_result()->fetch_assoc();
+                $stmtSaleLock->close();
 
-            $stmtMed = $conn->prepare('SELECT med_name, med_qty, med_price FROM meds WHERE med_id = ? LIMIT 1');
-            $stmtMed->bind_param('i', $mid);
-            $stmtMed->execute();
-            $medData = $stmtMed->get_result()->fetch_assoc();
-            $stmtMed->close();
+                if (!$saleRow || ($saleRow['status'] ?? 'Finalized') === 'Finalized') {
+                    throw new RuntimeException('Cannot modify items on a finalized order.');
+                }
 
-            if ($existing && $medData) {
+                $stmtEx = $conn->prepare('SELECT sale_qty, batch_no FROM sales_items WHERE sale_id = ? AND med_id = ? LIMIT 1 FOR UPDATE');
+                $stmtEx->bind_param('ii', $sid, $mid);
+                $stmtEx->execute();
+                $existing = $stmtEx->get_result()->fetch_assoc();
+                $stmtEx->close();
+
+                $stmtMed = $conn->prepare('SELECT med_name, med_qty, med_price FROM meds WHERE med_id = ? LIMIT 1 FOR UPDATE');
+                $stmtMed->bind_param('i', $mid);
+                $stmtMed->execute();
+                $medData = $stmtMed->get_result()->fetch_assoc();
+                $stmtMed->close();
+
+                if (!$existing || !$medData) {
+                    throw new RuntimeException('Order item not found.');
+                }
+
                 $currentQty = (int)$existing['sale_qty'];
                 $newQty = $currentQty + $delta;
                 if ($delta > 0 && (int)$medData['med_qty'] < 1) {
-                    $error = 'No additional stock left for ' . $medData['med_name'] . '.';
-                } else {
-                    $conn->begin_transaction();
-                    try {
-                        $stmtDel = $conn->prepare('DELETE FROM sales_items WHERE sale_id = ? AND med_id = ?');
-                        $stmtDel->bind_param('ii', $sid, $mid);
-                        $stmtDel->execute();
-                        $stmtDel->close();
-                        fefo_restore_stock($conn, $mid, $currentQty, $existing['batch_no']);
-
-                        if ($newQty > 0) {
-                            $newTot = round((float)$medData['med_price'] * $newQty, 2);
-                            $allocatedBatch = fefo_allocate_stock($conn, $mid, $newQty);
-                            $stmtIns = $conn->prepare('INSERT INTO sales_items (sale_id, med_id, sale_qty, tot_price, batch_no) VALUES (?, ?, ?, ?, ?)');
-                            $stmtIns->bind_param('iiids', $sid, $mid, $newQty, $newTot, $allocatedBatch);
-                            $stmtIns->execute();
-                            $stmtIns->close();
-                        }
-                        $conn->commit();
-
-                        $conn->query("SET @p0 = $sid");
-                        $conn->query('CALL `TOTAL_AMT`(@p0, @p1)');
-                        $successMsg = $newQty > 0
-                            ? 'Updated ' . $medData['med_name'] . ' quantity to ' . $newQty . '.'
-                            : 'Removed ' . $medData['med_name'] . ' from Order #' . $sid . '.';
-                    } catch (Throwable $e) {
-                        $conn->rollback();
-                        $error = 'Could not update item quantity.';
-                    }
+                    throw new RuntimeException('No additional stock left for ' . $medData['med_name'] . '.');
                 }
+
+                $stmtDel = $conn->prepare('DELETE FROM sales_items WHERE sale_id = ? AND med_id = ?');
+                $stmtDel->bind_param('ii', $sid, $mid);
+                $stmtDel->execute();
+                $stmtDel->close();
+                fefo_restore_stock($conn, $mid, $currentQty, $existing['batch_no']);
+
+                if ($newQty > 0) {
+                    $newTot = round((float)$medData['med_price'] * $newQty, 2);
+                    $allocatedBatch = fefo_allocate_stock($conn, $mid, $newQty);
+                    $stmtIns = $conn->prepare('INSERT INTO sales_items (sale_id, med_id, sale_qty, tot_price, batch_no) VALUES (?, ?, ?, ?, ?)');
+                    $stmtIns->bind_param('iiids', $sid, $mid, $newQty, $newTot, $allocatedBatch);
+                    $stmtIns->execute();
+                    $stmtIns->close();
+                }
+                $conn->commit();
+
+                recalculate_sale_total($conn, $sid);
+                $successMsg = $newQty > 0
+                    ? 'Updated ' . $medData['med_name'] . ' quantity to ' . $newQty . '.'
+                    : 'Removed ' . $medData['med_name'] . ' from Order #' . $sid . '.';
+            } catch (Throwable $e) {
+                $conn->rollback();
+                $error = $e instanceof RuntimeException ? $e->getMessage() : 'Could not update item quantity.';
             }
         }
     }
@@ -216,7 +266,7 @@ $orderInteractions = [];
 $hasRxMed = false;
 if ($sid > 0) {
     $stmtSale = $conn->prepare(
-        "SELECT s.sale_id, s.c_id, s.rx_id, CONCAT(c.c_fname, ' ', c.c_lname) AS customer_name, c.loyalty_points, s.s_date, s.total_amt
+        "SELECT s.sale_id, s.c_id, s.rx_id, s.status, CONCAT(c.c_fname, ' ', c.c_lname) AS customer_name, c.loyalty_points, s.s_date, s.total_amt
          FROM sales s
          LEFT JOIN customer c ON c.c_id = s.c_id
          WHERE s.sale_id = ? LIMIT 1"
@@ -422,7 +472,7 @@ render_page_start('Point of Sale', 'admin', (string)$_SESSION['user'], 'Barcode 
       <h2 class="card-title">Current Order Summary</h2>
       <?php if ($activeSale): ?>
         <a href="pos2.php?sid=<?= (int)$activeSale['sale_id'] ?>" class="btn btn-primary btn-sm">
-          <?= icon('receipt', 16) ?><span>Checkout &amp; Print</span>
+          <?= icon('receipt', 16) ?><span><?= ($activeSale['status'] ?? 'Finalized') === 'Finalized' ? 'View Receipt' : 'Checkout & Print' ?></span>
         </a>
       <?php endif; ?>
     </div>
@@ -508,34 +558,42 @@ render_page_start('Point of Sale', 'admin', (string)$_SESSION['user'], 'Barcode 
                     <?php endif; ?>
                   </td>
                   <td class="num">
-                    <div class="qty-stepper">
-                      <form method="post" action="pos1.php?sid=<?= (int)$activeSale['sale_id'] ?>" style="display:inline;">
-                        <?= csrf_field() ?>
-                        <input type="hidden" name="sid" value="<?= (int)$activeSale['sale_id'] ?>">
-                        <input type="hidden" name="mid" value="<?= (int)$item['med_id'] ?>">
-                        <input type="hidden" name="delta" value="-1">
-                        <button type="submit" name="step_qty" value="1" class="qty-step-btn" aria-label="Decrease quantity of <?= e($item['med_name']) ?>">&minus;</button>
-                      </form>
-                      <span><?= (int)$item['sale_qty'] ?></span>
-                      <form method="post" action="pos1.php?sid=<?= (int)$activeSale['sale_id'] ?>" style="display:inline;">
-                        <?= csrf_field() ?>
-                        <input type="hidden" name="sid" value="<?= (int)$activeSale['sale_id'] ?>">
-                        <input type="hidden" name="mid" value="<?= (int)$item['med_id'] ?>">
-                        <input type="hidden" name="delta" value="1">
-                        <button type="submit" name="step_qty" value="1" class="qty-step-btn"<?= (int)$item['stock_left'] <= 0 ? ' disabled' : '' ?> aria-label="Increase quantity of <?= e($item['med_name']) ?>">+</button>
-                      </form>
-                    </div>
+                    <?php if (($activeSale['status'] ?? 'Finalized') !== 'Finalized'): ?>
+                      <div class="qty-stepper">
+                        <form method="post" action="pos1.php?sid=<?= (int)$activeSale['sale_id'] ?>" style="display:inline;">
+                          <?= csrf_field() ?>
+                          <input type="hidden" name="sid" value="<?= (int)$activeSale['sale_id'] ?>">
+                          <input type="hidden" name="mid" value="<?= (int)$item['med_id'] ?>">
+                          <input type="hidden" name="delta" value="-1">
+                          <button type="submit" name="step_qty" value="1" class="qty-step-btn" aria-label="Decrease quantity of <?= e($item['med_name']) ?>">&minus;</button>
+                        </form>
+                        <span><?= (int)$item['sale_qty'] ?></span>
+                        <form method="post" action="pos1.php?sid=<?= (int)$activeSale['sale_id'] ?>" style="display:inline;">
+                          <?= csrf_field() ?>
+                          <input type="hidden" name="sid" value="<?= (int)$activeSale['sale_id'] ?>">
+                          <input type="hidden" name="mid" value="<?= (int)$item['med_id'] ?>">
+                          <input type="hidden" name="delta" value="1">
+                          <button type="submit" name="step_qty" value="1" class="qty-step-btn"<?= (int)$item['stock_left'] <= 0 ? ' disabled' : '' ?> aria-label="Increase quantity of <?= e($item['med_name']) ?>">+</button>
+                        </form>
+                      </div>
+                    <?php else: ?>
+                      <?= (int)$item['sale_qty'] ?>
+                    <?php endif; ?>
                   </td>
                   <td class="num"><?= e(format_currency($item['med_price'])) ?></td>
                   <td class="num"><strong><?= e(format_currency($item['tot_price'])) ?></strong></td>
                   <td>
-                    <button type="button"
-                            class="btn btn-sm btn-danger-soft"
-                            data-delete-action="pos-delete.php"
-                            data-delete-label="<?= e($item['med_name'] ?: 'Item') ?> from Order #<?= (int)$activeSale['sale_id'] ?>"
-                            data-delete-params="<?= e(json_encode(['slid' => (int)$activeSale['sale_id'], 'mid' => (int)$item['med_id'], 'return' => 'pos1'])) ?>">
-                      <?= icon('trash', 14) ?><span>Remove</span>
-                    </button>
+                    <?php if (($activeSale['status'] ?? 'Finalized') !== 'Finalized'): ?>
+                      <button type="button"
+                              class="btn btn-sm btn-danger-soft"
+                              data-delete-action="pos-delete.php"
+                              data-delete-label="<?= e($item['med_name'] ?: 'Item') ?> from Order #<?= (int)$activeSale['sale_id'] ?>"
+                              data-delete-params="<?= e(json_encode(['slid' => (int)$activeSale['sale_id'], 'mid' => (int)$item['med_id'], 'return' => 'pos1'])) ?>">
+                        <?= icon('trash', 14) ?><span>Remove</span>
+                      </button>
+                    <?php else: ?>
+                      <span class="field-hint">Finalized</span>
+                    <?php endif; ?>
                   </td>
                 </tr>
               <?php endforeach; ?>

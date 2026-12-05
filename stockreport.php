@@ -17,7 +17,7 @@ if ($res) {
 }
 
 $headerBtn = '<button type="button" class="btn btn-secondary btn-sm no-print" data-print-page>' . icon('printer', 16) . '<span>Print Report</span></button>';
-render_page_start('Low Stock Alerts', 'admin', (string)$_SESSION['user'], 'Medicines with fewer than 50 units remaining in stock', $headerBtn);
+render_page_start('Low Stock Alerts', 'admin', (string)$_SESSION['user'], 'Medicines below their minimum stock threshold', $headerBtn);
 ?>
 
 <section class="card">

@@ -18,8 +18,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $rxDate = trim($_POST['rx_date'] ?? date('Y-m-d'));
         $notes = trim($_POST['notes'] ?? '');
 
-        if ($cid <= 0 || $doctor === '' || $rxDate === '') {
-            $error = 'Please select a customer, doctor name, and prescription date.';
+        if ($cid <= 0 || $doctor === '' || !valid_iso_date($rxDate)) {
+            $error = 'Please select a customer, doctor name, and a valid prescription date.';
         } else {
             try {
                 $filePath = save_prescription_upload($_FILES['rx_file'] ?? []);
@@ -43,13 +43,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($rxId > 0 && in_array($action, ['Verified', 'Rejected'], true)) {
             $verifier = $auth['label'];
             $stmt = $conn->prepare(
-                'UPDATE prescriptions SET status = ?, verified_by = ?, verified_at = NOW() WHERE rx_id = ?'
+                "UPDATE prescriptions SET status = ?, verified_by = ?, verified_at = NOW() WHERE rx_id = ? AND status = 'Pending'"
             );
             $stmt->bind_param('ssi', $action, $verifier, $rxId);
             $stmt->execute();
+            $affected = $stmt->affected_rows;
             $stmt->close();
             $conn->close();
-            redirect_with_flash('prescriptions.php', 'success', 'Prescription #' . $rxId . ' marked as ' . $action . '.');
+            if ($affected > 0) {
+                redirect_with_flash('prescriptions.php', 'success', 'Prescription #' . $rxId . ' marked as ' . $action . '.');
+            }
+            redirect_with_flash('prescriptions.php', 'warning', 'Prescription #' . $rxId . ' is no longer pending.');
         }
     }
 }
@@ -209,7 +213,7 @@ render_page_start('Digital Prescriptions', $auth['role'], $auth['label'], 'Uploa
                   <div class="field-hint"><?= e($r['notes']) ?></div>
                 <?php endif; ?>
                 <?php if (!empty($r['file_path'])): ?>
-                  <div class="field-hint"><a href="<?= e($r['file_path']) ?>" target="_blank" rel="noopener">View Attachment</a></div>
+                  <div class="field-hint"><a href="prescription-file.php?id=<?= (int)$r['rx_id'] ?>" target="_blank" rel="noopener">View Attachment</a></div>
                 <?php endif; ?>
               </td>
               <td class="num"><?= e($r['rx_date']) ?></td>

@@ -26,19 +26,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
         $phno = trim($_POST['ephno'] ?? '');
         $mail = trim($_POST['e_mail'] ?? '');
         $add = trim($_POST['eadd'] ?? '');
+        $newPass = $_POST['e_pass'] ?? '';
 
         if ($fname === '' || $lname === '' || $bdate === '' || $age < 18 || $sex === '' || $etype === '' || $jdate === '' || $sal < 0 || $phno === '' || $mail === '' || $add === '') {
             $error = 'Please fill in all required employee fields.';
+        } elseif ($newPass !== '' && strlen($newPass) < 6) {
+            $error = 'New portal password must be at least 6 characters long.';
         } else {
-            $stmt = $conn->prepare('UPDATE employee SET e_fname = ?, e_lname = ?, bdate = ?, e_age = ?, e_sex = ?, e_type = ?, e_jdate = ?, e_sal = ?, e_phno = ?, e_mail = ?, e_add = ? WHERE e_id = ?');
-            $stmt->bind_param('sssisssdsssi', $fname, $lname, $bdate, $age, $sex, $etype, $jdate, $sal, $phno, $mail, $add, $id);
-            if ($stmt->execute()) {
+            $conn->begin_transaction();
+            try {
+                $stmt = $conn->prepare('UPDATE employee SET e_fname = ?, e_lname = ?, bdate = ?, e_age = ?, e_sex = ?, e_type = ?, e_jdate = ?, e_sal = ?, e_phno = ?, e_mail = ?, e_add = ? WHERE e_id = ?');
+                $stmt->bind_param('sssisssdsssi', $fname, $lname, $bdate, $age, $sex, $etype, $jdate, $sal, $phno, $mail, $add, $id);
+                $stmt->execute();
                 $stmt->close();
+
+                if ($newPass !== '') {
+                    $hash = password_hash($newPass, PASSWORD_DEFAULT);
+                    $stmtPwd = $conn->prepare('UPDATE emplogin SET e_pass = ? WHERE e_id = ?');
+                    $stmtPwd->bind_param('si', $hash, $id);
+                    $stmtPwd->execute();
+                    $stmtPwd->close();
+                }
+
+                $conn->commit();
                 $conn->close();
                 redirect_with_flash('employee-view.php', 'success', 'Employee "' . $fname . ' ' . $lname . '" updated successfully.');
-            } else {
+            } catch (Throwable $e) {
+                $conn->rollback();
                 $error = 'Unable to update employee details.';
-                $stmt->close();
             }
         }
     }
@@ -135,6 +150,11 @@ render_page_start('Update Employee', 'admin', (string)$_SESSION['user'], 'Edit p
       <div class="form-field">
         <label for="eadd">Home Address <span class="req" aria-hidden="true">*</span></label>
         <input type="text" id="eadd" name="eadd" value="<?= e($_POST['eadd'] ?? $emp['e_add']) ?>" required>
+      </div>
+
+      <div class="form-field span-full">
+        <label for="e_pass">Reset Portal Password (Optional)</label>
+        <input type="password" id="e_pass" name="e_pass" minlength="6" placeholder="Leave blank to keep current password" autocomplete="new-password">
       </div>
     </div>
 

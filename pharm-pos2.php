@@ -2,16 +2,22 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_pharmacist();
+ensure_sales_status_column($conn);
 $ename = get_pharmacist_name($conn);
+$eid = (int)$_SESSION['user'];
 
 $sid = (int)($_GET['sid'] ?? $_SESSION['active_pharm_sale_id'] ?? 0);
 if ($sid <= 0) {
-    $resLast = $conn->query('SELECT sale_id FROM sales ORDER BY sale_id DESC LIMIT 1');
-    if ($resLast && $r = $resLast->fetch_assoc()) {
+    $stmtLast = $conn->prepare('SELECT sale_id FROM sales WHERE e_id = ? ORDER BY sale_id DESC LIMIT 1');
+    $stmtLast->bind_param('i', $eid);
+    $stmtLast->execute();
+    if ($r = $stmtLast->get_result()->fetch_assoc()) {
         $sid = (int)$r['sale_id'];
     }
+    $stmtLast->close();
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['custadd']) && $sid > 0) {
@@ -19,29 +25,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['custadd']) && $sid > 
         $conn->begin_transaction();
         try {
             $stmtLock = $conn->prepare(
-                'SELECT s.c_id, s.rx_id, s.points_earned, s.points_redeemed, s.discount_amt, c.loyalty_points
+                'SELECT s.c_id, s.e_id, s.rx_id, s.status, s.points_earned, s.points_redeemed, s.discount_amt, c.loyalty_points
                  FROM sales s
                  INNER JOIN customer c ON c.c_id = s.c_id
-                 WHERE s.sale_id = ? LIMIT 1 FOR UPDATE'
+                 WHERE s.sale_id = ? AND s.e_id = ? LIMIT 1 FOR UPDATE'
             );
-            $stmtLock->bind_param('i', $sid);
+            $stmtLock->bind_param('ii', $sid, $eid);
             $stmtLock->execute();
             $sRow = $stmtLock->get_result()->fetch_assoc();
             $stmtLock->close();
 
-            $stmtSum = $conn->prepare('SELECT COALESCE(SUM(tot_price), 0.00) AS raw_tot FROM sales_items WHERE sale_id = ?');
+            $stmtSum = $conn->prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(tot_price), 0.00) AS raw_tot FROM sales_items WHERE sale_id = ?');
             $stmtSum->bind_param('i', $sid);
             $stmtSum->execute();
-            $rawTotal = (float)($stmtSum->get_result()->fetch_assoc()['raw_tot'] ?? 0);
+            $sumRow = $stmtSum->get_result()->fetch_assoc();
+            $itemCount = (int)($sumRow['cnt'] ?? 0);
+            $rawTotal = (float)($sumRow['raw_tot'] ?? 0);
             $stmtSum->close();
 
             $netTotal = $rawTotal;
             $earned = 0;
             $redeem = 0;
 
-            if ($sRow) {
+            if ($sRow && $itemCount > 0) {
                 $cid = (int)$sRow['c_id'];
-                $alreadySettled = ((int)$sRow['points_earned'] > 0 || (int)$sRow['points_redeemed'] > 0);
+                $alreadySettled = (($sRow['status'] ?? 'Finalized') === 'Finalized' || (int)$sRow['points_earned'] > 0 || (int)$sRow['points_redeemed'] > 0);
                 if (!$alreadySettled) {
                     $availPts = max(0, (int)$sRow['loyalty_points']);
                     $requestedRedeem = max(0, (int)($_POST['redeem_points'] ?? 0));
@@ -51,7 +59,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['custadd']) && $sid > 
                     $earned = (int)floor($netTotal / 10);
 
                     $updSale = $conn->prepare(
-                        'UPDATE sales SET total_amt = ?, discount_amt = ?, points_redeemed = ?, points_earned = ? WHERE sale_id = ?'
+                        "UPDATE sales SET status = 'Finalized', total_amt = ?, discount_amt = ?, points_redeemed = ?, points_earned = ? WHERE sale_id = ?"
                     );
                     $updSale->bind_param('ddiii', $netTotal, $discountAmt, $redeem, $earned, $sid);
                     $updSale->execute();
@@ -80,17 +88,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['custadd']) && $sid > 
                         $insEarn->execute();
                         $insEarn->close();
                     }
-                } else {
-                    $netTotal = max(0.0, round($rawTotal - (float)$sRow['discount_amt'], 2));
-                    $updSale = $conn->prepare('UPDATE sales SET total_amt = ? WHERE sale_id = ?');
-                    $updSale->bind_param('di', $netTotal, $sid);
-                    $updSale->execute();
-                    $updSale->close();
                 }
 
                 if (!empty($sRow['rx_id'])) {
                     $rxId = (int)$sRow['rx_id'];
-                    $updRx = $conn->prepare("UPDATE prescriptions SET status = 'Dispensed', sale_id = ? WHERE rx_id = ?");
+                    $updRx = $conn->prepare("UPDATE prescriptions SET status = 'Dispensed', sale_id = ? WHERE rx_id = ? AND status = 'Verified'");
                     $updRx->bind_param('ii', $sid, $rxId);
                     $updRx->execute();
                     $updRx->close();
@@ -112,15 +114,15 @@ $saleInfo = null;
 $items = [];
 if ($sid > 0) {
     $stmt = $conn->prepare(
-        "SELECT s.sale_id, s.c_id, s.rx_id, CONCAT(c.c_fname, ' ', c.c_lname) AS customer_name, c.c_phno, c.loyalty_points,
+        "SELECT s.sale_id, s.c_id, s.rx_id, s.status, CONCAT(c.c_fname, ' ', c.c_lname) AS customer_name, c.c_phno, c.loyalty_points,
                 s.s_date, s.s_time, s.total_amt, s.discount_amt, s.points_redeemed, s.points_earned,
                 CONCAT(e.e_fname, ' ', e.e_lname) AS emp_name
          FROM sales s
          LEFT JOIN customer c ON c.c_id = s.c_id
          LEFT JOIN employee e ON e.e_id = s.e_id
-         WHERE s.sale_id = ? LIMIT 1"
+         WHERE s.sale_id = ? AND s.e_id = ? LIMIT 1"
     );
-    $stmt->bind_param('i', $sid);
+    $stmt->bind_param('ii', $sid, $eid);
     $stmt->execute();
     $saleInfo = $stmt->get_result()->fetch_assoc();
     $stmt->close();
@@ -159,7 +161,7 @@ render_page_start('Sales Invoice', 'pharmacist', $ename, $saleInfo ? ('Invoice #
   }
   $discountAmt = (float)($saleInfo['discount_amt'] ?? 0);
   $displayTotal = (float)$saleInfo['total_amt'] > 0 ? (float)$saleInfo['total_amt'] : max(0.0, $calcTotal - $discountAmt);
-  $isFinalized = ((float)$saleInfo['total_amt'] > 0 || (int)$saleInfo['points_earned'] > 0 || (int)$saleInfo['points_redeemed'] > 0);
+  $isFinalized = (($saleInfo['status'] ?? 'Finalized') === 'Finalized');
   $availPts = max(0, (int)($saleInfo['loyalty_points'] ?? 0));
   $maxRedeem = min($availPts, (int)floor($calcTotal));
 ?>
@@ -222,13 +224,17 @@ render_page_start('Sales Invoice', 'pharmacist', $ename, $saleInfo ? ('Invoice #
                 <td class="num"><?= e(format_currency($item['med_price'])) ?></td>
                 <td class="num"><strong><?= e(format_currency($item['tot_price'])) ?></strong></td>
                 <td class="no-print">
-                  <button type="button"
-                          class="btn btn-sm btn-danger-soft"
-                          data-delete-action="pharm-pos-delete.php"
-                          data-delete-label="<?= e($item['med_name'] ?: 'Item') ?>"
-                          data-delete-params="<?= e(json_encode(['slid' => (int)$saleInfo['sale_id'], 'mid' => (int)$item['med_id'], 'return' => 'pos2'])) ?>">
-                    <?= icon('trash', 14) ?><span>Remove</span>
-                  </button>
+                  <?php if (!$isFinalized): ?>
+                    <button type="button"
+                            class="btn btn-sm btn-danger-soft"
+                            data-delete-action="pharm-pos-delete.php"
+                            data-delete-label="<?= e($item['med_name'] ?: 'Item') ?>"
+                            data-delete-params="<?= e(json_encode(['slid' => (int)$saleInfo['sale_id'], 'mid' => (int)$item['med_id'], 'return' => 'pos2'])) ?>">
+                      <?= icon('trash', 14) ?><span>Remove</span>
+                    </button>
+                  <?php else: ?>
+                    <span class="field-hint">Locked</span>
+                  <?php endif; ?>
                 </td>
               </tr>
             <?php endforeach; ?>
@@ -278,9 +284,15 @@ render_page_start('Sales Invoice', 'pharmacist', $ename, $saleInfo ? ('Invoice #
       </form>
     <?php else: ?>
       <div class="form-actions no-print">
-        <a href="pharm-pos1.php?sid=<?= (int)$saleInfo['sale_id'] ?>" class="btn btn-secondary">
-          <?= icon('arrow-left', 16) ?><span>Edit Order</span>
-        </a>
+        <?php if (!$isFinalized): ?>
+          <a href="pharm-pos1.php?sid=<?= (int)$saleInfo['sale_id'] ?>" class="btn btn-secondary">
+            <?= icon('arrow-left', 16) ?><span>Edit Order</span>
+          </a>
+        <?php else: ?>
+          <a href="returns.php" class="btn btn-secondary">
+            <?= icon('repeat', 16) ?><span>Process Return</span>
+          </a>
+        <?php endif; ?>
         <a href="pharm-pos1.php?new=1" class="btn btn-primary">Start New Sale</a>
       </div>
     <?php endif; ?>

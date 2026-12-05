@@ -39,23 +39,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
             $error = 'Please complete all required employee fields (ID must be greater than 1 and age at least 18).';
         } elseif (($form['e_username'] !== '' && $epass === '') || ($form['e_username'] === '' && $epass !== '')) {
             $error = 'Provide both username and password to create a pharmacist portal login, or leave both blank.';
+        } elseif ($form['e_username'] !== '' && strlen($epass) < 6) {
+            $error = 'Portal password must be at least 6 characters long.';
         } else {
-            $stmt = $conn->prepare('INSERT INTO employee (e_id, e_fname, e_lname, bdate, e_age, e_sex, e_type, e_jdate, e_sal, e_phno, e_mail, e_add) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
-            $stmt->bind_param('isssisssdsss', $id, $form['efname'], $form['elname'], $form['ebdate'], $age, $form['esex'], $form['etype'], $form['ejdate'], $sal, $form['ephno'], $form['e_mail'], $form['eadd']);
-
-            if ($stmt->execute()) {
+            $conn->begin_transaction();
+            try {
+                $stmt = $conn->prepare('INSERT INTO employee (e_id, e_fname, e_lname, bdate, e_age, e_sex, e_type, e_jdate, e_sal, e_phno, e_mail, e_add) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+                $stmt->bind_param('isssisssdsss', $id, $form['efname'], $form['elname'], $form['ebdate'], $age, $form['esex'], $form['etype'], $form['ejdate'], $sal, $form['ephno'], $form['e_mail'], $form['eadd']);
+                $stmt->execute();
                 $stmt->close();
+
                 if ($form['e_username'] !== '' && $epass !== '') {
+                    $passHash = password_hash($epass, PASSWORD_DEFAULT);
                     $stmtLogin = $conn->prepare('INSERT INTO emplogin (e_id, e_username, e_pass) VALUES (?, ?, ?)');
-                    $stmtLogin->bind_param('iss', $id, $form['e_username'], $epass);
-                    @$stmtLogin->execute();
+                    $stmtLogin->bind_param('iss', $id, $form['e_username'], $passHash);
+                    $stmtLogin->execute();
                     $stmtLogin->close();
                 }
+
+                $conn->commit();
                 $conn->close();
                 redirect_with_flash('employee-view.php', 'success', 'Employee "' . $form['efname'] . ' ' . $form['elname'] . '" added successfully.');
-            } else {
-                $error = 'Unable to add employee. Employee ID #' . $id . ' may already exist.';
-                $stmt->close();
+            } catch (Throwable $e) {
+                $conn->rollback();
+                $error = 'Unable to add employee. Employee ID #' . $id . ' or portal username may already exist.';
             }
         }
     }

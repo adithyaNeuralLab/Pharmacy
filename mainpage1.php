@@ -21,20 +21,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $usernameValue = trim($_POST['uname'] ?? '');
         $password = $_POST['pwd'] ?? '';
 
-        if ($usernameValue === '' || $password === '') {
+        if (!verify_csrf()) {
+            $error = 'Security check failed. Please refresh the page and try again.';
+        } elseif (($rateMsg = check_login_rate_limit('pharmacist')) !== null) {
+            $error = $rateMsg;
+        } elseif ($usernameValue === '' || $password === '') {
             $error = 'Please enter both username and password.';
         } else {
-            $stmt = $conn->prepare('SELECT e_id FROM emplogin WHERE e_username = ? AND e_pass = ? LIMIT 1');
-            $stmt->bind_param('ss', $usernameValue, $password);
+            $stmt = $conn->prepare('SELECT e_id, e_pass FROM emplogin WHERE e_username = ? LIMIT 1');
+            $stmt->bind_param('s', $usernameValue);
             $stmt->execute();
             $res = $stmt->get_result();
             $row = $res->fetch_assoc();
             $stmt->close();
 
-            if (!$row) {
+            $check = $row ? verify_user_password($password, (string)$row['e_pass']) : ['valid' => false, 'needs_rehash' => false];
+            if (!$row || !$check['valid']) {
+                record_login_failure('pharmacist');
                 $error = 'Invalid pharmacist username or password.';
             } else {
+                if ($check['needs_rehash']) {
+                    $newHash = password_hash($password, PASSWORD_DEFAULT);
+                    $updHash = $conn->prepare('UPDATE emplogin SET e_pass = ? WHERE e_id = ?');
+                    if ($updHash) {
+                        $eid = (int)$row['e_id'];
+                        $updHash->bind_param('si', $newHash, $eid);
+                        $updHash->execute();
+                        $updHash->close();
+                    }
+                }
+                clear_login_failures('pharmacist');
                 session_regenerate_id(true);
+                rotate_csrf_token();
                 $_SESSION['user'] = (int)$row['e_id'];
                 $_SESSION['role'] = 'pharmacist';
                 $name = get_pharmacist_name($conn);
@@ -113,6 +131,7 @@ $flash = get_flash();
         <?php endif; ?>
 
         <form method="post" action="mainpage1.php" data-validate>
+          <?= csrf_field() ?>
           <div class="form-field" style="margin-block-end: 1rem;">
             <label for="uname">Username <span class="req" aria-hidden="true">*</span></label>
             <input type="text" id="uname" name="uname" value="<?= e($usernameValue) ?>" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" required autofocus>
