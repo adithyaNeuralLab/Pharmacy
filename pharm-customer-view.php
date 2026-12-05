@@ -39,6 +39,7 @@ render_page_start('Customer Directory', 'pharmacist', $ename, 'Look up registere
         <div class="search-box" style="flex: 1 1 220px;">
           <span class="search-icon"><?= icon('search', 16) ?></span>
           <input type="search" id="pharm-cust-search" name="valuetosearch" value="<?= e($searchTerm) ?>" placeholder="Search by ID, name, or phone..." aria-label="Search customers" data-table-filter="pharm-cust-table">
+          <kbd class="search-kbd" aria-hidden="true">/</kbd>
         </div>
         <button type="submit" name="search" value="1" class="btn btn-primary">Search</button>
         <?php if ($searchTerm !== ''): ?>

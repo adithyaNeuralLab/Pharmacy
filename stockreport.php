@@ -16,7 +16,7 @@ if ($res) {
     }
 }
 
-$headerBtn = '<button type="button" class="btn btn-secondary btn-sm no-print" onclick="window.print()">' . icon('printer', 16) . '<span>Print Report</span></button>';
+$headerBtn = '<button type="button" class="btn btn-secondary btn-sm no-print" data-print-page>' . icon('printer', 16) . '<span>Print Report</span></button>';
 render_page_start('Low Stock Alerts', 'admin', (string)$_SESSION['user'], 'Medicines with fewer than 50 units remaining in stock', $headerBtn);
 ?>
 
@@ -25,9 +25,13 @@ render_page_start('Low Stock Alerts', 'admin', (string)$_SESSION['user'], 'Medic
     <search class="search-box">
       <span class="search-icon"><?= icon('search', 16) ?></span>
       <input type="search" id="stock-search" placeholder="Filter low stock items..." aria-label="Filter low stock medicines" data-table-filter="stock-table">
+      <kbd class="search-kbd" aria-hidden="true">/</kbd>
     </search>
     <div class="toolbar-meta">
       <span data-row-count="stock-table"><?= count($rows) ?> alert<?= count($rows) === 1 ? '' : 's' ?></span>
+      <button type="button" class="btn btn-secondary btn-sm" data-export-csv="stock-table" data-export-name="low-stock-report.csv" data-export-skip-last>
+        <?= icon('download', 15) ?><span>Export CSV</span>
+      </button>
     </div>
   </div>
 
@@ -57,7 +61,7 @@ render_page_start('Low Stock Alerts', 'admin', (string)$_SESSION['user'], 'Medic
               <td class="num" data-value="<?= $qty ?>"><span class="badge <?= $qty <= 10 ? 'badge-danger' : 'badge-warning' ?>"><?= $qty ?> units</span></td>
               <td><?= e($row['category']) ?></td>
               <td class="num" data-value="<?= (float)$row['med_price'] ?>"><?= e(format_currency($row['med_price'])) ?></td>
-              <td class="no-print"><a href="purchase-add.php" class="btn btn-sm btn-primary">Record Purchase</a></td>
+              <td class="no-print"><a href="purchase-add.php?mid=<?= (int)$row['med_id'] ?>" class="btn btn-sm btn-primary">Record Purchase</a></td>
             </tr>
           <?php endforeach; ?>
         <?php endif; ?>

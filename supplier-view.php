@@ -22,9 +22,13 @@ render_page_start('Suppliers', 'admin', (string)$_SESSION['user'], 'Manage pharm
     <search class="search-box">
       <span class="search-icon"><?= icon('search', 16) ?></span>
       <input type="search" id="supplier-search" placeholder="Filter suppliers by name, address, phone, or email..." aria-label="Filter suppliers" data-table-filter="suppliers-table">
+      <kbd class="search-kbd" aria-hidden="true">/</kbd>
     </search>
     <div class="toolbar-meta">
       <span data-row-count="suppliers-table"><?= count($rows) ?> record<?= count($rows) === 1 ? '' : 's' ?></span>
+      <button type="button" class="btn btn-secondary btn-sm" data-export-csv="suppliers-table" data-export-name="suppliers.csv" data-export-skip-last>
+        <?= icon('download', 15) ?><span>Export CSV</span>
+      </button>
     </div>
   </div>
 

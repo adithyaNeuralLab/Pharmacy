@@ -64,7 +64,7 @@ if ($start !== '' && $end !== '') {
 }
 
 $profit = $samt - $pamt;
-$headerBtn = '<button type="button" class="btn btn-secondary btn-sm no-print" onclick="window.print()">' . icon('printer', 16) . '<span>Print Report</span></button>';
+$headerBtn = '<button type="button" class="btn btn-secondary btn-sm no-print" data-print-page>' . icon('printer', 16) . '<span>Print Report</span></button>';
 render_page_start('Transactions & Profit Report', 'admin', (string)$_SESSION['user'], 'Compare supplier purchase spend against sales revenue over any date range', $headerBtn);
 ?>
 
@@ -128,10 +128,15 @@ render_page_start('Transactions & Profit Report', 'admin', (string)$_SESSION['us
   <section class="card">
     <div class="card-header">
       <h2 class="card-title">Stock Purchases (<?= count($purchases) ?>)</h2>
-      <span class="badge badge-info">Total: <?= e(format_currency($pamt)) ?></span>
+      <div class="toolbar-meta">
+        <span class="badge badge-info">Total: <?= e(format_currency($pamt)) ?></span>
+        <button type="button" class="btn btn-secondary btn-sm no-print" data-export-csv="report-purchases-table" data-export-name="purchases-report.csv">
+          <?= icon('download', 15) ?><span>Export CSV</span>
+        </button>
+      </div>
     </div>
     <div class="table-wrapper" tabindex="0" role="region" aria-label="Purchases in selected date range">
-      <table class="data-table">
+      <table class="data-table" id="report-purchases-table">
         <thead>
           <tr>
             <th scope="col">Purchase ID</th>
@@ -165,10 +170,15 @@ render_page_start('Transactions & Profit Report', 'admin', (string)$_SESSION['us
   <section class="card">
     <div class="card-header">
       <h2 class="card-title">Sales Invoices (<?= count($sales) ?>)</h2>
-      <span class="badge badge-success">Total: <?= e(format_currency($samt)) ?></span>
+      <div class="toolbar-meta">
+        <span class="badge badge-success">Total: <?= e(format_currency($samt)) ?></span>
+        <button type="button" class="btn btn-secondary btn-sm no-print" data-export-csv="report-sales-table" data-export-name="sales-report.csv">
+          <?= icon('download', 15) ?><span>Export CSV</span>
+        </button>
+      </div>
     </div>
     <div class="table-wrapper" tabindex="0" role="region" aria-label="Sales in selected date range">
-      <table class="data-table">
+      <table class="data-table" id="report-sales-table">
         <thead>
           <tr>
             <th scope="col">Sale ID</th>
