@@ -1395,6 +1395,129 @@ dialog.modal-dialog::backdrop {
   flex-shrink: 0;
 }
 
+.modal-icon-info {
+  inline-size: 42px;
+  block-size: 42px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.scanner-viewport-wrap {
+  margin-block-start: 1rem;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: #0f172a;
+  border: 1px solid var(--border-color);
+  aspect-ratio: 16 / 10;
+  display: grid;
+  place-items: center;
+}
+
+.scanner-video {
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+}
+
+.scan-bar {
+  display: flex;
+  gap: 0.5rem;
+  align-items: stretch;
+  flex-wrap: wrap;
+}
+
+.scan-bar .search-box {
+  flex: 1 1 210px;
+  max-inline-size: none;
+}
+
+.clinical-warning-card {
+  padding: 0.9rem 1rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--warning);
+  background: var(--warning-soft);
+  color: var(--text-primary);
+  margin-block-end: 1rem;
+}
+
+.clinical-warning-card.is-severe {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.clinical-warning-title {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-weight: 700;
+  font-size: 0.9rem;
+  margin-block-end: 0.4rem;
+}
+
+.clinical-warning-list {
+  margin: 0;
+  padding-inline-start: 1.25rem;
+  font-size: 0.85rem;
+  display: grid;
+  gap: 0.3rem;
+}
+
+.check-pill-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 0.65rem;
+}
+
+.check-pill {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  padding: 0.65rem 0.8rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface-alt);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.check-pill:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.check-pill input[type="checkbox"] {
+  margin-block-start: 0.2rem;
+  inline-size: 18px;
+  block-size: 18px;
+  flex-shrink: 0;
+}
+
+.checkbox-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-block-size: 44px;
+  cursor: pointer;
+}
+
+.checkbox-inline input[type="checkbox"] {
+  inline-size: 18px;
+  block-size: 18px;
+}
+
+.rx-preview-frame {
+  inline-size: 100%;
+  max-block-size: 65dvh;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  margin-block-start: 0.9rem;
+}
+
 .modal-title {
   margin: 0;
   font-size: 1.1rem;

@@ -27,6 +27,7 @@ $form = [
     'pid' => (string)next_id($conn, 'purchase', 'p_id', 301),
     'sid' => '',
     'mid' => $preselectMid > 0 ? (string)$preselectMid : '',
+    'batch_no' => '',
     'pqty' => '',
     'pcost' => '',
     'pdate' => date('Y-m-d'),
@@ -46,21 +47,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
         $mid = (int)$form['mid'];
         $qty = (int)$form['pqty'];
         $cost = (float)$form['pcost'];
+        $batchNo = $form['batch_no'] !== '' ? $form['batch_no'] : ('BCH-' . $mid . '-' . $pid);
 
         if ($pid <= 0 || $sid <= 0 || $mid <= 0 || $qty <= 0 || $cost < 0 || $form['pdate'] === '' || $form['mdate'] === '' || $form['edate'] === '') {
             $error = 'Please fill in all purchase details with valid values.';
         } elseif ($form['edate'] <= $form['mdate']) {
             $error = 'Expiry date must be later than manufacturing date.';
         } else {
-            $stmt = $conn->prepare('INSERT INTO purchase (p_id, sup_id, med_id, p_qty, p_cost, pur_date, mfg_date, exp_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
-            $stmt->bind_param('iiiidsss', $pid, $sid, $mid, $qty, $cost, $form['pdate'], $form['mdate'], $form['edate']);
-            if ($stmt->execute()) {
+            $conn->begin_transaction();
+            try {
+                $stmt = $conn->prepare('INSERT INTO purchase (p_id, sup_id, med_id, p_qty, p_cost, pur_date, mfg_date, exp_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+                $stmt->bind_param('iiiidsss', $pid, $sid, $mid, $qty, $cost, $form['pdate'], $form['mdate'], $form['edate']);
+                $stmt->execute();
                 $stmt->close();
+
+                $unitCost = $qty > 0 ? round($cost / $qty, 2) : 0.00;
+                $stmtBatch = $conn->prepare(
+                    'INSERT INTO med_batches (med_id, sup_id, batch_no, mfg_date, exp_date, batch_qty, unit_cost)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE batch_qty = batch_qty + VALUES(batch_qty), exp_date = VALUES(exp_date), mfg_date = VALUES(mfg_date)'
+                );
+                $stmtBatch->bind_param('iisssid', $mid, $sid, $batchNo, $form['mdate'], $form['edate'], $qty, $unitCost);
+                $stmtBatch->execute();
+                $stmtBatch->close();
+
+                $conn->commit();
                 $conn->close();
-                redirect_with_flash('purchase-view.php', 'success', 'Purchase #' . $pid . ' recorded and inventory stock updated.');
-            } else {
+                redirect_with_flash('purchase-view.php', 'success', 'Purchase #' . $pid . ' (Batch ' . $batchNo . ') recorded and inventory stock updated.');
+            } catch (Throwable $e) {
+                $conn->rollback();
                 $error = 'Unable to record purchase. Check that this Purchase/Supplier/Medicine combination does not already exist.';
-                $stmt->close();
             }
         }
     }
@@ -105,6 +121,11 @@ render_page_start('Add New Purchase', 'admin', (string)$_SESSION['user'], 'Log i
             </option>
           <?php endforeach; ?>
         </select>
+      </div>
+
+      <div class="form-field">
+        <label for="batch_no">Batch Number</label>
+        <input type="text" id="batch_no" name="batch_no" value="<?= e($form['batch_no']) ?>" placeholder="Auto-generated if blank">
       </div>
 
       <div class="form-field">

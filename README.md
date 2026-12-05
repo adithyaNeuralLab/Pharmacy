@@ -8,16 +8,17 @@ A modern, responsive **Pharmacy & Drug Database Management System (DBMS)** built
 
 ### Role-Based Portals
 - **Administrator Portal (`mainpage.php` -> `adminmainpage.php`)**
-  - Live KPI dashboard: total medicines, stock units, total sales revenue, low-stock count (`< 50` units), expiring batches (`<= 6 months`), 7-day sales revenue mini chart, and stock-by-category breakdown.
-  - Full CRUD for **Medicines**, **Suppliers**, **Stock Purchases** (with 1-click restock prefill from Low Stock Alerts), **Employees** (with optional Pharmacist portal login creation), and **Customers**.
-  - **Point of Sale (POS)** billing with quick medicine filtering, live unit-price & line-total preview, inline `-`/`+` quantity steppers, atomic stock validation, and print-ready invoices.
-  - **Analytics & Reports**: Low-stock report (`CALL STOCK()`), 6-month expiry report (`CALL EXPIRY()`) with status filters, date-range Transaction & Profit report (`P_AMT`, `S_AMT`), and 1-click **CSV Export** across tables and reports.
+  - Live KPI dashboard: total medicines, stock units, total sales revenue, low-stock count (`< min_stock`), expiring batches (`<= 6 months`), 7-day sales revenue mini chart, and stock-by-category breakdown.
+  - Full CRUD for **Medicines** (with EAN/UPC barcodes, reorder thresholds, composition, contraindications & Rx flag), **Suppliers**, **Stock Purchases**, **Employees**, and **Customers**.
+  - **Batch-wise Inventory & FEFO** (`batches.php`): Track batch numbers, manufacturing/expiry dates, batch quantities, and automatic **First Expiry, First Out (FEFO)** stock allocation.
+  - **Automatic Reorder Suggestions & Purchase Orders** (`reorder-suggestions.php`, `purchase-orders.php`, `po-view.php`): Detect below-minimum stock, auto-generate Draft POs by supplier, track `Draft -> Ordered -> Received`, and receive batches directly into stock.
+  - **Clinical & POS** (`pos1.php`, `pos2.php`, `prescriptions.php`, `drug-interactions.php`, `returns.php`, `loyalty.php`): Barcode scanning (USB wedge + camera `BarcodeDetector`), live drug interaction & contraindication warnings, digital prescription upload/verification/linking, customer & supplier returns/refunds, and loyalty point earning/redemption (`1 pt per ₹10`, `1 pt = ₹1.00`).
+  - **Analytics & Reports**: Low-stock report (`CALL STOCK()`), 6-month expiry report (`CALL EXPIRY()`), date-range Transaction & Profit report (`P_AMT`, `S_AMT`), and 1-click **CSV Export**.
 - **Pharmacist Portal (`mainpage1.php` -> `pharmmainpage.php`)**
   - Counter dashboard with stock snapshot, recent invoices, and personal sales totals.
-  - Fast **Inventory Lookup** (`CALL SEARCH_INVENTORY()`) by medicine name, ID, category, or rack location with stock-status filter chips.
-  - Customer onboarding & lookup (`pharm-customer.php`, `pharm-customer-view.php`).
-  - Streamlined **POS Counter** (`pharm-pos1.php`, `pharm-pos2.php`) with inline quantity steppers and print-ready receipts.
-  - **My Sales History** (`pharm-sales.php`) to review, filter, export, and reprint past receipts.
+  - Fast **Inventory Lookup** (`CALL SEARCH_INVENTORY()`) & **Batches & FEFO** lookup with barcode scanning and stock-status filter chips.
+  - **Digital Prescriptions**, **Drug Interaction Checker**, **Customer Returns**, **Customer Loyalty**, and **My Sales History** (`pharm-sales.php`).
+  - Streamlined **POS Counter** (`pharm-pos1.php`, `pharm-pos2.php`) with barcode scanning, FEFO batch dispensing, live interaction alerts, loyalty redemption, and print-ready receipts.
 
 ### UI, UX & Security Enhancements
 - **Clean Sectioned Navigation & Dark Mode**: Single-click sectioned sidebar on desktop, slide-over drawer on mobile/tablet, system-aware light/dark theme (`color-scheme` + `localStorage` persistence) across both portals and login screens, plus 1-click demo credential fill.
@@ -50,13 +51,23 @@ PHARMACY/
 │   ├── auth.php              # Session guards, CSRF tokens, flash messages, formatting helpers
 │   ├── icons.php             # Inline SVG icon helper
 │   ├── layout.php            # Shared page shell, sidebar navigation, topbar
-│   └── footer.php            # Shared footer & accessible delete confirmation <dialog>
+│   ├── pharmacy_helpers.php  # FEFO allocation, interaction checks, loyalty tiers, Rx uploads
+│   └── footer.php            # Shared footer, delete modal & barcode scanner <dialog>
+├── uploads/prescriptions/    # Uploaded digital prescriptions (gitignored except .gitkeep)
 ├── config.php                # MySQL connection (supports env vars or XAMPP defaults)
 ├── index.php                 # Entry redirect to login/dashboard
 ├── mainpage.php              # Admin login portal
 ├── mainpage1.php             # Pharmacist login portal
 ├── adminmainpage.php         # Admin dashboard
 ├── pharmmainpage.php         # Pharmacist dashboard
+├── batches.php               # Batch-wise inventory & FEFO dispensing queue
+├── reorder-suggestions.php   # Minimum stock alerts & 1-click PO generation
+├── purchase-orders.php       # Supplier Purchase Order management
+├── po-view.php               # Purchase Order line items & stock receiving
+├── prescriptions.php         # Digital prescription upload, verification & POS linking
+├── drug-interactions.php     # Drug composition, contraindications & interaction checker
+├── returns.php               # Customer & supplier returns and refund tracking
+├── loyalty.php               # Customer loyalty points, tiers & ledger
 ├── inventory-*.php           # Medicine inventory CRUD
 ├── supplier-*.php            # Supplier CRUD
 ├── purchase-*.php            # Stock purchase batch CRUD
@@ -76,16 +87,16 @@ PHARMACY/
 
 ## Database Objects (`database/pharmacy.sql`)
 
-- **Tables**: `employee`, `admin`, `emplogin`, `meds`, `suppliers`, `purchase`, `customer`, `sales`, `sales_items`
+- **Tables**: `employee`, `admin`, `emplogin`, `meds`, `med_batches`, `suppliers`, `purchase`, `purchase_orders`, `purchase_order_items`, `customer`, `prescriptions`, `sales`, `sales_items`, `drug_interactions`, `returns`, `loyalty_transactions`
 - **Triggers**:
   - `trg_sales_before_insert`: Auto-populates `s_date`, `s_time`, and default `total_amt`
   - `trg_purchase_after_insert` / `update` / `delete`: Keeps `meds.med_qty` synchronized with incoming stock batches
-  - `trg_sales_items_after_insert` / `delete`: Deducts/restores `meds.med_qty` and recalculates `sales.total_amt`
+  - `trg_sales_items_after_insert` / `update` / `delete`: Deducts/restores `meds.med_qty` and recalculates `sales.total_amt`
 - **Stored Procedures & Functions**:
-  - `TOTAL_AMT(sid, OUT total)` — Computes and saves an invoice total
-  - `STOCK()` — Lists medicines with `med_qty < 50`
+  - `TOTAL_AMT(sid, OUT total)` — Computes and saves an invoice total (with loyalty discount)
+  - `STOCK()` — Lists medicines with `med_qty < min_stock`
   - `EXPIRY()` — Lists purchase batches expiring within 6 months
-  - `SEARCH_INVENTORY(query_str)` — Searches medicines by ID, name, category, or rack
+  - `SEARCH_INVENTORY(query_str)` — Searches medicines by ID, name, category, rack, barcode, or composition
   - `P_AMT(start_date, end_date)` & `S_AMT(start_date, end_date)` — Computes total purchase cost and sales revenue in a date range
 
 ---
@@ -117,8 +128,8 @@ PHARMACY/
 
 ## Repository Branches & Tags
 
-- **Branches**: `main` (production releases), `develop` (integration), `staging` (pre-release verification), `release/v1.1.0`
-- **Tags**: `v0.1.0` (initial repo), `v1.0.0` (modernized baseline), `v1.1.0` (simplified navigation, POS/dashboard upgrades, pharmacist sales history & CSV export)
+- **Branches**: `main` (production releases), `develop` (integration), `staging` (pre-release verification), `release/v1.1.0`, `release/v2.0.0`
+- **Tags**: `v0.1.0` (initial repo), `v1.0.0` (modernized baseline), `v1.1.0` (simplified navigation, POS/dashboard upgrades, pharmacist sales history & CSV export), `v2.0.0` (batch/FEFO inventory, barcode scanning, auto reorder & POs, digital Rx, returns/refunds, drug interaction checker, and customer loyalty system)
 
 ---
 

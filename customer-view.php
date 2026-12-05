@@ -2,11 +2,12 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_admin();
 
 $rows = [];
-$res = $conn->query('SELECT c_id, c_fname, c_lname, c_age, c_sex, c_phno, c_mail FROM customer ORDER BY c_id ASC');
+$res = $conn->query('SELECT c_id, c_fname, c_lname, c_age, c_sex, c_phno, c_mail, loyalty_points FROM customer ORDER BY c_id ASC');
 if ($res) {
     while ($r = $res->fetch_assoc()) {
         $rows[] = $r;
@@ -43,14 +44,18 @@ render_page_start('Customers', 'admin', (string)$_SESSION['user'], 'Manage regis
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="customer-table" command="--sort" aria-description="Sortable"><span>Sex</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="customer-table" command="--sort" aria-description="Sortable"><span>Phone</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="customer-table" command="--sort" aria-description="Sortable"><span>Email</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
+          <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="customer-table" command="--sort" aria-description="Sortable"><span>Loyalty</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col">Actions</th>
         </tr>
       </thead>
       <tbody>
         <?php if (empty($rows)): ?>
-          <tr data-empty-row><td colspan="7" class="empty-state">No customers registered yet. <a href="customer-add.php">Add a customer</a>.</td></tr>
+          <tr data-empty-row><td colspan="8" class="empty-state">No customers registered yet. <a href="customer-add.php">Add a customer</a>.</td></tr>
         <?php else: ?>
-          <?php foreach ($rows as $row): ?>
+          <?php foreach ($rows as $row):
+            $pts = (int)($row['loyalty_points'] ?? 0);
+            $tier = loyalty_tier($pts);
+          ?>
             <tr>
               <td class="num" data-value="<?= (int)$row['c_id'] ?>">#<?= (int)$row['c_id'] ?></td>
               <td><strong><?= e($row['c_fname'] . ' ' . $row['c_lname']) ?></strong></td>
@@ -58,6 +63,7 @@ render_page_start('Customers', 'admin', (string)$_SESSION['user'], 'Manage regis
               <td><?= e($row['c_sex']) ?></td>
               <td class="num"><?= e($row['c_phno']) ?></td>
               <td><?= e($row['c_mail']) ?></td>
+              <td class="num" data-value="<?= $pts ?>"><a href="loyalty.php" class="badge <?= e($tier['class']) ?>" style="text-decoration:none;"><?= e($tier['label']) ?> &bull; <?= $pts ?> pts</a></td>
               <td>
                 <div class="table-actions">
                   <a class="btn btn-sm btn-success-soft" href="customer-update.php?id=<?= (int)$row['c_id'] ?>" aria-label="Edit <?= e($row['c_fname'] . ' ' . $row['c_lname']) ?>">
