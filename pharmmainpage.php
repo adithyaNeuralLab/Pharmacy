@@ -17,6 +17,23 @@ $stmtSales->execute();
 $myStats = $stmtSales->get_result()->fetch_assoc();
 $stmtSales->close();
 
+$myRecentSales = [];
+$stmtRecent = $conn->prepare(
+    "SELECT s.sale_id, s.s_date, s.total_amt, CONCAT(c.c_fname, ' ', c.c_lname) AS customer_name
+     FROM sales s
+     LEFT JOIN customer c ON c.c_id = s.c_id
+     WHERE s.e_id = ?
+     ORDER BY s.sale_id DESC
+     LIMIT 5"
+);
+$stmtRecent->bind_param('i', $eid);
+$stmtRecent->execute();
+$resRecent = $stmtRecent->get_result();
+while ($r = $resRecent->fetch_assoc()) {
+    $myRecentSales[] = $r;
+}
+$stmtRecent->close();
+
 $recentMeds = [];
 if ($res = $conn->query('SELECT med_id, med_name, med_qty, category, med_price, location_rack FROM meds ORDER BY med_qty ASC LIMIT 6')) {
     while ($r = $res->fetch_assoc()) {
@@ -47,14 +64,14 @@ render_page_start('Pharmacist Dashboard', 'pharmacist', $ename, 'Dispensing coun
     <span class="kpi-icon is-info"><?= icon('user-check', 22) ?></span>
   </a>
 
-  <div class="kpi-card">
+  <a href="pharm-sales.php" class="kpi-card">
     <div>
       <div class="kpi-label">Your Processed Sales</div>
       <div class="kpi-value"><?= (int)($myStats['cnt'] ?? 0) ?></div>
       <div class="kpi-sub"><?= e(format_currency($myStats['rev'] ?? 0)) ?> total billed</div>
     </div>
     <span class="kpi-icon"><?= icon('receipt', 22) ?></span>
-  </div>
+  </a>
 </section>
 
 <section class="quick-actions-grid" aria-label="Quick actions">
@@ -81,45 +98,89 @@ render_page_start('Pharmacist Dashboard', 'pharmacist', $ename, 'Dispensing coun
       <span>Register a walk-in patient</span>
     </span>
   </a>
+
+  <a href="pharm-sales.php" class="action-tile">
+    <span class="action-tile-icon"><?= icon('history', 22) ?></span>
+    <span class="action-tile-body">
+      <strong>My Sales History</strong>
+      <span>Review &amp; reprint past receipts</span>
+    </span>
+  </a>
 </section>
 
-<section class="card">
-  <div class="card-header">
-    <h2 class="card-title">Stock Availability Snapshot</h2>
-    <a href="pharm-inventory.php" class="btn btn-ghost btn-sm">Full Inventory</a>
-  </div>
-  <div class="table-wrapper" tabindex="0" role="region" aria-label="Medicine stock snapshot">
-    <table class="data-table">
-      <thead>
-        <tr>
-          <th scope="col">Medicine</th>
-          <th scope="col">Category</th>
-          <th scope="col">Rack Location</th>
-          <th scope="col">Price</th>
-          <th scope="col">Stock</th>
-        </tr>
-      </thead>
-      <tbody>
-        <?php if (empty($recentMeds)): ?>
-          <tr><td colspan="5" class="empty-state">No medicines found in inventory.</td></tr>
-        <?php else: ?>
-          <?php foreach ($recentMeds as $m):
-            $qty = (int)$m['med_qty'];
-            $badgeClass = $qty <= 0 ? 'badge-danger' : ($qty < 50 ? 'badge-warning' : 'badge-success');
-          ?>
-            <tr>
-              <td><strong><?= e($m['med_name']) ?></strong></td>
-              <td><?= e($m['category']) ?></td>
-              <td><span class="badge badge-neutral"><?= e($m['location_rack']) ?></span></td>
-              <td class="num"><?= e(format_currency($m['med_price'])) ?></td>
-              <td class="num"><span class="badge <?= $badgeClass ?>"><?= $qty ?> units</span></td>
-            </tr>
-          <?php endforeach; ?>
-        <?php endif; ?>
-      </tbody>
-    </table>
-  </div>
-</section>
+<div class="dashboard-split">
+  <section class="card">
+    <div class="card-header">
+      <h2 class="card-title">Stock Availability Snapshot</h2>
+      <a href="pharm-inventory.php" class="btn btn-ghost btn-sm">Full Inventory</a>
+    </div>
+    <div class="table-wrapper" tabindex="0" role="region" aria-label="Medicine stock snapshot">
+      <table class="data-table" style="min-inline-size: 420px;">
+        <thead>
+          <tr>
+            <th scope="col">Medicine</th>
+            <th scope="col">Rack</th>
+            <th scope="col">Price</th>
+            <th scope="col">Stock</th>
+          </tr>
+        </thead>
+        <tbody>
+          <?php if (empty($recentMeds)): ?>
+            <tr><td colspan="4" class="empty-state">No medicines found in inventory.</td></tr>
+          <?php else: ?>
+            <?php foreach ($recentMeds as $m):
+              $qty = (int)$m['med_qty'];
+              $badgeClass = $qty <= 0 ? 'badge-danger' : ($qty < 50 ? 'badge-warning' : 'badge-success');
+            ?>
+              <tr>
+                <td>
+                  <strong><?= e($m['med_name']) ?></strong>
+                  <div class="field-hint"><?= e($m['category']) ?></div>
+                </td>
+                <td><span class="badge badge-neutral"><?= e($m['location_rack']) ?></span></td>
+                <td class="num"><?= e(format_currency($m['med_price'])) ?></td>
+                <td class="num"><span class="badge <?= $badgeClass ?>"><?= $qty ?></span></td>
+              </tr>
+            <?php endforeach; ?>
+          <?php endif; ?>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-header">
+      <h2 class="card-title">My Recent Invoices</h2>
+      <a href="pharm-sales.php" class="btn btn-ghost btn-sm">View all</a>
+    </div>
+    <div class="table-wrapper" tabindex="0" role="region" aria-label="Your recent invoices">
+      <table class="data-table" style="min-inline-size: 400px;">
+        <thead>
+          <tr>
+            <th scope="col">Invoice</th>
+            <th scope="col">Customer</th>
+            <th scope="col">Date</th>
+            <th scope="col">Amount</th>
+          </tr>
+        </thead>
+        <tbody>
+          <?php if (empty($myRecentSales)): ?>
+            <tr><td colspan="4" class="empty-state">No sales processed yet.</td></tr>
+          <?php else: ?>
+            <?php foreach ($myRecentSales as $sale): ?>
+              <tr>
+                <td class="num"><a href="pharm-pos2.php?sid=<?= (int)$sale['sale_id'] ?>">#<?= (int)$sale['sale_id'] ?></a></td>
+                <td><?= e($sale['customer_name'] ?: 'Walk-in') ?></td>
+                <td class="num"><?= e($sale['s_date']) ?></td>
+                <td class="num"><strong><?= e(format_currency($sale['total_amt'])) ?></strong></td>
+              </tr>
+            <?php endforeach; ?>
+          <?php endif; ?>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
 
 <?php
 $conn->close();

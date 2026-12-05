@@ -27,9 +27,13 @@ render_page_start('Employees', 'admin', (string)$_SESSION['user'], 'Manage pharm
     <search class="search-box">
       <span class="search-icon"><?= icon('search', 16) ?></span>
       <input type="search" id="employee-search" placeholder="Filter by name, role, phone, or email..." aria-label="Filter employees" data-table-filter="employee-table">
+      <kbd class="search-kbd" aria-hidden="true">/</kbd>
     </search>
     <div class="toolbar-meta">
       <span data-row-count="employee-table"><?= count($rows) ?> record<?= count($rows) === 1 ? '' : 's' ?></span>
+      <button type="button" class="btn btn-secondary btn-sm" data-export-csv="employee-table" data-export-name="employees.csv" data-export-skip-last>
+        <?= icon('download', 15) ?><span>Export CSV</span>
+      </button>
     </div>
   </div>
 

@@ -1,12 +1,14 @@
 /**
  * Pharmacia DBMS - Client-Side Enhancements
- * - Theme toggle (Light / Dark)
+ * - Theme toggle (Light / Dark) + OS prefers-color-scheme live sync
  * - Responsive sidebar drawer
- * - Accessible sidebar navigation groups
+ * - Accessible sidebar navigation groups (if present)
  * - Sortable tables via Invoker Commands (`command="--sort"`) + fallback
- * - Live table search filtering
+ * - Live table search filtering + status chip filters + `/` shortcut
+ * - CSV export for visible table rows
  * - Native <dialog> delete confirmation modal + closedby fallback
- * - Password visibility toggle (`aria-pressed`)
+ * - Password visibility toggle (`aria-pressed`) + one-click demo fill
+ * - Print button handler (no inline onclick)
  */
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -15,23 +17,38 @@ document.addEventListener('DOMContentLoaded', () => {
   initNavGroups();
   initAlertDismiss();
   initPasswordToggles();
+  initDemoFill();
+  initPrintButtons();
   initSortableTables();
   initTableFilters();
+  initSearchShortcut();
+  initCsvExports();
   initDeleteDialogs();
   initFormValidation();
 });
 
 function initThemeToggle() {
+  const applyTheme = (mode) => {
+    document.documentElement.setAttribute('data-theme', mode);
+  };
+
+  if (window.matchMedia) {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    mq.addEventListener('change', (e) => {
+      try {
+        if (!localStorage.getItem('pharmacia-theme')) {
+          applyTheme(e.matches ? 'dark' : 'light');
+        }
+      } catch (err) {}
+    });
+  }
+
   const btn = document.getElementById('theme-toggle');
   if (!btn) return;
   btn.addEventListener('click', () => {
     const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
     const next = isDark ? 'light' : 'dark';
-    if (next === 'dark') {
-      document.documentElement.setAttribute('data-theme', 'dark');
-    } else {
-      document.documentElement.removeAttribute('data-theme');
-    }
+    applyTheme(next);
     try {
       localStorage.setItem('pharmacia-theme', next);
     } catch (e) {}
@@ -104,6 +121,28 @@ function initPasswordToggles() {
   });
 }
 
+function initDemoFill() {
+  document.querySelectorAll('[data-fill-demo]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const user = btn.getAttribute('data-demo-user') || '';
+      const pass = btn.getAttribute('data-demo-pass') || '';
+      const unameInput = document.getElementById('uname');
+      const pwdInput = document.getElementById('pwd');
+      if (unameInput) unameInput.value = user;
+      if (pwdInput) {
+        pwdInput.value = pass;
+        pwdInput.focus();
+      }
+    });
+  });
+}
+
+function initPrintButtons() {
+  document.querySelectorAll('[data-print-page]').forEach((btn) => {
+    btn.addEventListener('click', () => window.print());
+  });
+}
+
 function initSortableTables() {
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
   const liveStatus = document.getElementById('table-live-status');
@@ -172,7 +211,10 @@ function initTableFilters() {
     const tableId = input.getAttribute('data-table-filter');
     const table = tableId ? document.getElementById(tableId) : null;
     if (!table || !table.tBodies[0]) return;
+
     const countEl = document.querySelector(`[data-row-count="${tableId}"]`);
+    const chipGroup = document.querySelector(`[data-filter-group="${tableId}"]`);
+    let activeStatus = 'all';
 
     const applyFilter = () => {
       const term = input.value.trim().toLowerCase();
@@ -181,7 +223,10 @@ function initTableFilters() {
       for (const row of rows) {
         if (row.dataset.emptyRow !== undefined) continue;
         const text = row.textContent.toLowerCase();
-        const match = term === '' || text.includes(term);
+        const rowStatus = (row.dataset.status || '').toLowerCase();
+        const textMatch = term === '' || text.includes(term);
+        const statusMatch = activeStatus === 'all' || rowStatus === activeStatus;
+        const match = textMatch && statusMatch;
         row.hidden = !match;
         if (match) visible++;
       }
@@ -191,6 +236,72 @@ function initTableFilters() {
     };
 
     input.addEventListener('input', applyFilter);
+
+    if (chipGroup) {
+      chipGroup.querySelectorAll('[data-filter-value]').forEach((chip) => {
+        chip.addEventListener('click', () => {
+          activeStatus = (chip.getAttribute('data-filter-value') || 'all').toLowerCase();
+          chipGroup.querySelectorAll('[data-filter-value]').forEach((c) => {
+            c.setAttribute('aria-pressed', c === chip ? 'true' : 'false');
+          });
+          applyFilter();
+        });
+      });
+    }
+  });
+}
+
+function initSearchShortcut() {
+  const searchInput = document.querySelector('[data-table-filter]');
+  if (!searchInput) return;
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+    const tag = document.activeElement ? document.activeElement.tagName : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement?.isContentEditable) {
+      return;
+    }
+    e.preventDefault();
+    searchInput.focus();
+    searchInput.select();
+  });
+}
+
+function initCsvExports() {
+  document.querySelectorAll('[data-export-csv]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tableId = btn.getAttribute('data-export-csv');
+      const filename = btn.getAttribute('data-export-name') || `${tableId || 'export'}.csv`;
+      const table = tableId ? document.getElementById(tableId) : null;
+      if (!table) return;
+
+      const skipLastCol = btn.hasAttribute('data-export-skip-last');
+      const escapeCsv = (val) => `"${String(val).replace(/"/g, '""')}"`;
+
+      const lines = [];
+      const headCells = [...(table.tHead?.rows[0]?.cells || [])];
+      const maxCols = skipLastCol ? Math.max(0, headCells.length - 1) : headCells.length;
+      if (maxCols > 0) {
+        lines.push(headCells.slice(0, maxCols).map((th) => escapeCsv(th.textContent.trim())).join(','));
+      }
+
+      const bodyRows = [...(table.tBodies[0]?.rows || [])];
+      for (const row of bodyRows) {
+        if (row.hidden || row.dataset.emptyRow !== undefined) continue;
+        const cells = [...row.cells].slice(0, maxCols);
+        lines.push(cells.map((td) => escapeCsv(td.textContent.replace(/\s+/g, ' ').trim())).join(','));
+      }
+
+      const blob = new Blob([lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    });
   });
 }
 
@@ -202,7 +313,6 @@ function initDeleteDialogs() {
   const fieldsBox = document.getElementById('confirm-delete-fields');
   const messageEl = document.getElementById('confirm-delete-message');
 
-  // Fallback for browsers without closedby="any"
   if (!('closedBy' in HTMLDialogElement.prototype)) {
     const outside = (e) => {
       const r = dialog.getBoundingClientRect();

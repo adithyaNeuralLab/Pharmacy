@@ -30,7 +30,7 @@ if ($sRes = $conn->query('SELECT sup_id, sup_name FROM suppliers')) {
     }
 }
 
-$headerBtn = '<button type="button" class="btn btn-secondary btn-sm no-print" onclick="window.print()">' . icon('printer', 16) . '<span>Print Report</span></button>';
+$headerBtn = '<button type="button" class="btn btn-secondary btn-sm no-print" data-print-page>' . icon('printer', 16) . '<span>Print Report</span></button>';
 render_page_start('Expiring Stock Report', 'admin', (string)$_SESSION['user'], 'Stock batches expired or expiring within the next 6 months', $headerBtn);
 ?>
 
@@ -39,9 +39,18 @@ render_page_start('Expiring Stock Report', 'admin', (string)$_SESSION['user'], '
     <search class="search-box">
       <span class="search-icon"><?= icon('search', 16) ?></span>
       <input type="search" id="expiry-search" placeholder="Filter by batch, supplier, or medicine..." aria-label="Filter expiring batches" data-table-filter="expiry-table">
+      <kbd class="search-kbd" aria-hidden="true">/</kbd>
     </search>
+    <div class="filter-chips" data-filter-group="expiry-table" role="group" aria-label="Filter by expiry status">
+      <button type="button" class="chip-btn" data-filter-value="all" aria-pressed="true">All</button>
+      <button type="button" class="chip-btn" data-filter-value="expired" aria-pressed="false">Expired</button>
+      <button type="button" class="chip-btn" data-filter-value="soon" aria-pressed="false">Expiring Soon</button>
+    </div>
     <div class="toolbar-meta">
       <span data-row-count="expiry-table"><?= count($rows) ?> batch<?= count($rows) === 1 ? '' : 'es' ?></span>
+      <button type="button" class="btn btn-secondary btn-sm" data-export-csv="expiry-table" data-export-name="expiry-report.csv">
+        <?= icon('download', 15) ?><span>Export CSV</span>
+      </button>
     </div>
   </div>
 
@@ -71,7 +80,7 @@ render_page_start('Expiring Stock Report', 'admin', (string)$_SESSION['user'], '
             $medLabel = $medNames[(int)$row['med_id']] ?? ('Medicine #' . $row['med_id']);
             $supLabel = $supNames[(int)$row['sup_id']] ?? ('Supplier #' . $row['sup_id']);
           ?>
-            <tr>
+            <tr data-status="<?= $isExpired ? 'expired' : 'soon' ?>">
               <td class="num" data-value="<?= (int)$row['p_id'] ?>">#<?= (int)$row['p_id'] ?></td>
               <td><?= e($supLabel) ?></td>
               <td><strong><?= e($medLabel) ?></strong></td>

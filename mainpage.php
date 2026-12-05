@@ -53,10 +53,27 @@ $flash = get_flash();
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
   <title>Admin Login | Pharmacia DBMS</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('pharmacia-theme');
+        if (saved === 'dark' || saved === 'light') {
+          document.documentElement.setAttribute('data-theme', saved);
+        } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+          document.documentElement.setAttribute('data-theme', 'dark');
+        }
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="assets/css/app.css">
 </head>
 <body class="auth-page">
+  <button type="button" class="icon-btn auth-theme-toggle" id="theme-toggle" aria-label="Toggle color theme" title="Toggle light/dark theme">
+    <span class="theme-icon-sun"><?= icon('sun', 18) ?></span>
+    <span class="theme-icon-moon"><?= icon('moon', 18) ?></span>
+  </button>
   <main class="auth-container">
     <div class="auth-card">
       <section class="auth-hero" aria-label="System overview">
@@ -115,7 +132,8 @@ $flash = get_flash();
         </form>
 
         <div class="demo-hint">
-          <strong>Default Demo Admin:</strong> Username <code>admin</code> &bull; Password <code>admin123</code>
+          <span><strong>Demo Admin:</strong> <code>admin</code> / <code>admin123</code></span>
+          <button type="button" class="btn btn-secondary btn-sm" data-fill-demo data-demo-user="admin" data-demo-pass="admin123">Fill Demo</button>
         </div>
       </section>
     </div>

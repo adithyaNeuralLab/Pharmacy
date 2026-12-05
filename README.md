@@ -8,19 +8,20 @@ A modern, responsive **Pharmacy & Drug Database Management System (DBMS)** built
 
 ### Role-Based Portals
 - **Administrator Portal (`mainpage.php` -> `adminmainpage.php`)**
-  - Live KPI dashboard: total medicines, stock units, total sales revenue, low-stock count (`< 50` units), and expiring batches (`<= 6 months`).
-  - Full CRUD for **Medicines**, **Suppliers**, **Stock Purchases**, **Employees** (with optional Pharmacist portal login creation), and **Customers**.
-  - **Point of Sale (POS)** billing with real-time stock checks, printable invoices, and order finalization.
-  - **Analytics & Reports**: Low-stock report (`CALL STOCK()`), 6-month expiry report (`CALL EXPIRY()`), and date-range Transaction & Profit report (`P_AMT`, `S_AMT`).
+  - Live KPI dashboard: total medicines, stock units, total sales revenue, low-stock count (`< 50` units), expiring batches (`<= 6 months`), 7-day sales revenue mini chart, and stock-by-category breakdown.
+  - Full CRUD for **Medicines**, **Suppliers**, **Stock Purchases** (with 1-click restock prefill from Low Stock Alerts), **Employees** (with optional Pharmacist portal login creation), and **Customers**.
+  - **Point of Sale (POS)** billing with quick medicine filtering, live unit-price & line-total preview, inline `-`/`+` quantity steppers, atomic stock validation, and print-ready invoices.
+  - **Analytics & Reports**: Low-stock report (`CALL STOCK()`), 6-month expiry report (`CALL EXPIRY()`) with status filters, date-range Transaction & Profit report (`P_AMT`, `S_AMT`), and 1-click **CSV Export** across tables and reports.
 - **Pharmacist Portal (`mainpage1.php` -> `pharmmainpage.php`)**
-  - Counter dashboard with stock snapshot and personal sales totals.
-  - Fast **Inventory Lookup** (`CALL SEARCH_INVENTORY()`) by medicine name, ID, category, or rack location.
+  - Counter dashboard with stock snapshot, recent invoices, and personal sales totals.
+  - Fast **Inventory Lookup** (`CALL SEARCH_INVENTORY()`) by medicine name, ID, category, or rack location with stock-status filter chips.
   - Customer onboarding & lookup (`pharm-customer.php`, `pharm-customer-view.php`).
-  - Streamlined **POS Counter** (`pharm-pos1.php`, `pharm-pos2.php`) with print-ready receipts.
+  - Streamlined **POS Counter** (`pharm-pos1.php`, `pharm-pos2.php`) with inline quantity steppers and print-ready receipts.
+  - **My Sales History** (`pharm-sales.php`) to review, filter, export, and reprint past receipts.
 
 ### UI, UX & Security Enhancements
-- **Responsive Design & Dark Mode**: Persistent sidebar on desktop, slide-over drawer on mobile/tablet, and light/dark theme toggle persisted in `localStorage`.
-- **Interactive Data Tables**: Instant client-side search filtering and sortable columns (`Intl.Collator` + numeric sorting).
+- **Clean Sectioned Navigation & Dark Mode**: Single-click sectioned sidebar on desktop, slide-over drawer on mobile/tablet, system-aware light/dark theme (`color-scheme` + `localStorage` persistence) across both portals and login screens, plus 1-click demo credential fill.
+- **Interactive Data Tables**: Instant client-side search filtering (`/` keyboard shortcut), status filter chips, sortable columns (`Intl.Collator` + numeric sorting), and CSV export of visible rows.
 - **Accessible Native Modals**: `<dialog>` confirmation modal for all destructive delete actions, submitted via `POST` with CSRF tokens.
 - **Database Integrity & Security**: Prepared statements (`mysqli`), CSRF protection across mutations, HTML output escaping, role-guarded sessions, and MySQL triggers/stored routines.
 
@@ -62,6 +63,7 @@ PHARMACY/
 ├── employee-*.php            # Employee CRUD
 ├── customer-*.php            # Customer CRUD
 ├── pos1.php / pos2.php       # Admin POS & printable invoice
+├── pharm-sales.php           # Pharmacist personal sales & receipt history
 ├── pharm-*.php               # Pharmacist inventory, customer & POS pages
 ├── sales-view.php            # Sales invoice history
 ├── salesitems-view.php       # Dispensed line items history
@@ -110,6 +112,13 @@ PHARMACY/
 | Administrator | `mainpage.php` | `admin` | `admin123` |
 | Pharmacist | `mainpage1.php` | `pharmacist` | `pharma123` |
 | Pharmacist | `mainpage1.php` | `rohan` | `rohan123` |
+
+---
+
+## Repository Branches & Tags
+
+- **Branches**: `main` (production releases), `develop` (integration), `staging` (pre-release verification), `release/v1.1.0`
+- **Tags**: `v0.1.0` (initial repo), `v1.0.0` (modernized baseline), `v1.1.0` (simplified navigation, POS/dashboard upgrades, pharmacist sales history & CSV export)
 
 ---
 

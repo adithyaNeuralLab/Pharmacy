@@ -19,7 +19,7 @@
       <div class="modal-header">
         <span class="modal-icon-danger"><?= icon('alert', 22) ?></span>
         <div>
-          <h1 id="confirm-delete-title" class="modal-title">Confirm Deletion</h1>
+          <h2 id="confirm-delete-title" class="modal-title">Confirm Deletion</h2>
           <p id="confirm-delete-message" class="modal-desc">Are you sure you want to remove this record? This action cannot be undone.</p>
         </div>
       </div>

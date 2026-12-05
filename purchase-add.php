@@ -22,10 +22,11 @@ if ($mRes) {
 }
 
 $error = '';
+$preselectMid = (int)($_GET['mid'] ?? 0);
 $form = [
     'pid' => (string)next_id($conn, 'purchase', 'p_id', 301),
     'sid' => '',
-    'mid' => '',
+    'mid' => $preselectMid > 0 ? (string)$preselectMid : '',
     'pqty' => '',
     'pcost' => '',
     'pdate' => date('Y-m-d'),

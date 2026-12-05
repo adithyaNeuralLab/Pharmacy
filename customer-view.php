@@ -22,9 +22,13 @@ render_page_start('Customers', 'admin', (string)$_SESSION['user'], 'Manage regis
     <search class="search-box">
       <span class="search-icon"><?= icon('search', 16) ?></span>
       <input type="search" id="customer-search" placeholder="Filter customers by ID, name, phone, or email..." aria-label="Filter customers" data-table-filter="customer-table">
+      <kbd class="search-kbd" aria-hidden="true">/</kbd>
     </search>
     <div class="toolbar-meta">
       <span data-row-count="customer-table"><?= count($rows) ?> record<?= count($rows) === 1 ? '' : 's' ?></span>
+      <button type="button" class="btn btn-secondary btn-sm" data-export-csv="customer-table" data-export-name="customers.csv" data-export-skip-last>
+        <?= icon('download', 15) ?><span>Export CSV</span>
+      </button>
     </div>
   </div>
 
