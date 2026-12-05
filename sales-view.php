@@ -28,9 +28,13 @@ render_page_start('Sales Invoices', 'admin', (string)$_SESSION['user'], 'Complet
     <search class="search-box">
       <span class="search-icon"><?= icon('search', 16) ?></span>
       <input type="search" id="sales-search" placeholder="Filter by invoice ID, customer, employee, or date..." aria-label="Filter sales invoices" data-table-filter="sales-table">
+      <kbd class="search-kbd" aria-hidden="true">/</kbd>
     </search>
     <div class="toolbar-meta">
       <span data-row-count="sales-table"><?= count($rows) ?> record<?= count($rows) === 1 ? '' : 's' ?></span>
+      <button type="button" class="btn btn-secondary btn-sm" data-export-csv="sales-table" data-export-name="sales-invoices.csv" data-export-skip-last>
+        <?= icon('download', 15) ?><span>Export CSV</span>
+      </button>
     </div>
   </div>
 

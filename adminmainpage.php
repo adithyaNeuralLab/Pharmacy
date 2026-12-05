@@ -13,6 +13,48 @@ $expiringCount = (int)($conn->query('SELECT COUNT(*) AS c FROM purchase WHERE ex
 $totalRevenue = (float)($conn->query('SELECT COALESCE(SUM(total_amt), 0) AS s FROM sales')->fetch_assoc()['s'] ?? 0);
 $customerCount = (int)($conn->query('SELECT COUNT(*) AS c FROM customer')->fetch_assoc()['c'] ?? 0);
 
+// 7-day sales revenue series
+$salesByDay = [];
+for ($i = 6; $i >= 0; $i--) {
+    $d = date('Y-m-d', strtotime("-$i days"));
+    $salesByDay[$d] = 0.0;
+}
+$res7 = $conn->query(
+    "SELECT s_date, COALESCE(SUM(total_amt), 0) AS amt
+     FROM sales
+     WHERE s_date >= DATE_SUB(CURDATE(), INTERVAL 6 DAY)
+     GROUP BY s_date"
+);
+if ($res7) {
+    while ($r = $res7->fetch_assoc()) {
+        if (isset($salesByDay[$r['s_date']])) {
+            $salesByDay[$r['s_date']] = (float)$r['amt'];
+        }
+    }
+}
+$maxDayAmt = max(array_merge([1.0], array_values($salesByDay)));
+
+// Inventory breakdown by category
+$categoryStats = [];
+$resCat = $conn->query(
+    'SELECT category, COUNT(*) AS skus, COALESCE(SUM(med_qty), 0) AS units
+     FROM meds
+     GROUP BY category
+     ORDER BY units DESC
+     LIMIT 5'
+);
+if ($resCat) {
+    while ($r = $resCat->fetch_assoc()) {
+        $categoryStats[] = $r;
+    }
+}
+$maxCatUnits = 1;
+foreach ($categoryStats as $cs) {
+    if ((int)$cs['units'] > $maxCatUnits) {
+        $maxCatUnits = (int)$cs['units'];
+    }
+}
+
 // Low stock preview
 $lowStockRows = [];
 $resLow = $conn->query('SELECT med_id, med_name, med_qty, category, location_rack FROM meds WHERE med_qty < 50 ORDER BY med_qty ASC LIMIT 5');
@@ -101,13 +143,6 @@ render_page_start('Admin Dashboard', 'admin', (string)$_SESSION['user'], 'Overvi
       <span>Restock from suppliers</span>
     </span>
   </a>
-  <a href="employee-view.php" class="action-tile">
-    <span class="action-tile-icon"><?= icon('users', 22) ?></span>
-    <span class="action-tile-body">
-      <strong>Staff Directory</strong>
-      <span>Manage pharmacists &amp; roles</span>
-    </span>
-  </a>
   <a href="salesreport.php" class="action-tile">
     <span class="action-tile-icon"><?= icon('receipt', 22) ?></span>
     <span class="action-tile-body">
@@ -116,6 +151,56 @@ render_page_start('Admin Dashboard', 'admin', (string)$_SESSION['user'], 'Overvi
     </span>
   </a>
 </section>
+
+<div class="dashboard-split" style="margin-block-end: 1.25rem;">
+  <section class="card">
+    <div class="card-header">
+      <h2 class="card-title">7-Day Sales Activity</h2>
+      <a href="salesreport.php" class="btn btn-ghost btn-sm">Full Report</a>
+    </div>
+    <div class="mini-chart" role="img" aria-label="Sales revenue over the last 7 days">
+      <?php foreach ($salesByDay as $dateStr => $amt):
+        $pct = $amt > 0 ? max(8, (int)round(($amt / $maxDayAmt) * 100)) : 4;
+        $shortLabel = date('D', strtotime($dateStr));
+      ?>
+        <div class="mini-bar-col" title="<?= e($dateStr . ': ' . format_currency($amt)) ?>">
+          <span class="mini-bar-value"><?= $amt > 0 ? '₹' . number_format($amt, 0) : '–' ?></span>
+          <div class="mini-bar-track">
+            <div class="mini-bar" style="block-size: <?= $pct ?>%;"></div>
+          </div>
+          <span class="mini-bar-label"><?= e($shortLabel) ?></span>
+        </div>
+      <?php endforeach; ?>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-header">
+      <h2 class="card-title">Stock by Category</h2>
+      <a href="inventory-view.php" class="btn btn-ghost btn-sm">All Categories</a>
+    </div>
+    <?php if (empty($categoryStats)): ?>
+      <div class="empty-state">No inventory categories recorded yet.</div>
+    <?php else: ?>
+      <div class="bar-list">
+        <?php foreach ($categoryStats as $cat):
+          $units = (int)$cat['units'];
+          $pct = max(4, (int)round(($units / $maxCatUnits) * 100));
+        ?>
+          <div class="bar-item">
+            <div class="bar-item-head">
+              <strong><?= e($cat['category']) ?></strong>
+              <span class="field-hint num"><?= number_format($units) ?> units &bull; <?= (int)$cat['skus'] ?> SKU<?= (int)$cat['skus'] === 1 ? '' : 's' ?></span>
+            </div>
+            <div class="bar-track" aria-hidden="true">
+              <div class="bar-fill" style="inline-size: <?= $pct ?>%;"></div>
+            </div>
+          </div>
+        <?php endforeach; ?>
+      </div>
+    <?php endif; ?>
+  </section>
+</div>
 
 <div class="dashboard-split">
   <section class="card">

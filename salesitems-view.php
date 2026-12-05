@@ -25,9 +25,13 @@ render_page_start('Sold Products History', 'admin', (string)$_SESSION['user'], '
     <search class="search-box">
       <span class="search-icon"><?= icon('search', 16) ?></span>
       <input type="search" id="sold-items-search" placeholder="Filter by sale ID, medicine ID, or name..." aria-label="Filter sold products" data-table-filter="sold-items-table">
+      <kbd class="search-kbd" aria-hidden="true">/</kbd>
     </search>
     <div class="toolbar-meta">
       <span data-row-count="sold-items-table"><?= count($rows) ?> record<?= count($rows) === 1 ? '' : 's' ?></span>
+      <button type="button" class="btn btn-secondary btn-sm" data-export-csv="sold-items-table" data-export-name="sold-items.csv">
+        <?= icon('download', 15) ?><span>Export CSV</span>
+      </button>
     </div>
   </div>
 

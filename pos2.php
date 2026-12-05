@@ -23,7 +23,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['custadd']) && $sid > 
             $completedTotal = (float)$rTot['TOTAL'];
         }
         unset($_SESSION['active_admin_sale_id']);
-        set_flash('success', 'Order #' . $sid . ' finalized! Total amount: ' . format_currency($completedTotal ?? 0));
+        $conn->close();
+        redirect_with_flash('pos2.php?sid=' . $sid, 'success', 'Order #' . $sid . ' finalized! Total amount: ' . format_currency($completedTotal ?? 0));
     }
 }
 
@@ -60,7 +61,7 @@ if ($sid > 0) {
     }
 }
 
-$headerBtn = '<button type="button" class="btn btn-secondary btn-sm no-print" onclick="window.print()">' . icon('printer', 16) . '<span>Print Invoice</span></button>';
+$headerBtn = '<button type="button" class="btn btn-secondary btn-sm no-print" data-print-page>' . icon('printer', 16) . '<span>Print Invoice</span></button>';
 render_page_start('Sales Invoice', 'admin', (string)$_SESSION['user'], $saleInfo ? ('Invoice #' . (int)$saleInfo['sale_id']) : 'Order checkout and receipt', $headerBtn);
 ?>
 
@@ -72,6 +73,11 @@ render_page_start('Sales Invoice', 'admin', (string)$_SESSION['user'], $saleInfo
   </section>
 <?php else: ?>
   <section class="card">
+    <div class="print-only" style="margin-block-end: 1rem; border-block-end: 1px solid #cbd5e1; padding-block-end: 0.75rem;">
+      <strong style="font-size: 1.25rem;">Pharmacia Pharmacy &amp; Drug Store</strong>
+      <div style="font-size: 0.85rem; color: #475569;">Customer Tax &amp; Dispensing Receipt</div>
+    </div>
+
     <div class="card-header">
       <div>
         <h2 class="card-title">Pharmacia Pharmacy &bull; Invoice #<?= (int)$saleInfo['sale_id'] ?></h2>
@@ -147,6 +153,10 @@ render_page_start('Sales Invoice', 'admin', (string)$_SESSION['user'], $saleInfo
         <div class="field-hint">Includes all <?= count($items) ?> dispensed item<?= count($items) === 1 ? '' : 's' ?></div>
       </div>
       <div class="invoice-total-amount"><?= e(format_currency($displayTotal)) ?></div>
+    </div>
+
+    <div class="print-only" style="margin-block-start: 1.5rem; text-align: center; font-size: 0.85rem; color: #475569;">
+      Thank you for choosing Pharmacia. Get well soon!
     </div>
 
     <div class="form-actions no-print">

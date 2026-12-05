@@ -41,38 +41,108 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['custadd'])) {
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
     if (!verify_csrf()) {
         $error = 'Security check failed. Please try again.';
+    } elseif ($sid <= 0) {
+        $error = 'Please select a customer and click "Start New Sale" first.';
     } else {
-        if ($sid <= 0) {
-            $error = 'Please select a customer and click "Start New Sale" first.';
-        } else {
-            $mid = (int)($_POST['medid'] ?? 0);
-            $qty = (int)($_POST['mcqty'] ?? 0);
+        $mid = (int)($_POST['medid'] ?? $_POST['med'] ?? 0);
+        $qty = (int)($_POST['mcqty'] ?? 0);
 
-            $stmtMed = $conn->prepare('SELECT med_id, med_name, med_qty, med_price FROM meds WHERE med_id = ? LIMIT 1');
+        $stmtMed = $conn->prepare('SELECT med_id, med_name, med_qty, med_price FROM meds WHERE med_id = ? LIMIT 1');
+        $stmtMed->bind_param('i', $mid);
+        $stmtMed->execute();
+        $medData = $stmtMed->get_result()->fetch_assoc();
+        $stmtMed->close();
+
+        if (!$medData) {
+            $error = 'Please select a valid medicine.';
+        } elseif ($qty <= 0 || $qty > (int)$medData['med_qty']) {
+            $error = 'Invalid quantity. Available stock for ' . $medData['med_name'] . ' is ' . (int)$medData['med_qty'] . '.';
+        } else {
+            $stmtEx = $conn->prepare('SELECT sale_qty, tot_price FROM sales_items WHERE sale_id = ? AND med_id = ? LIMIT 1');
+            $stmtEx->bind_param('ii', $sid, $mid);
+            $stmtEx->execute();
+            $existing = $stmtEx->get_result()->fetch_assoc();
+            $stmtEx->close();
+
+            $newQty = $qty + (int)($existing['sale_qty'] ?? 0);
+            $newTot = round((float)$medData['med_price'] * $newQty, 2);
+
+            $conn->begin_transaction();
+            try {
+                if ($existing) {
+                    $stmtDel = $conn->prepare('DELETE FROM sales_items WHERE sale_id = ? AND med_id = ?');
+                    $stmtDel->bind_param('ii', $sid, $mid);
+                    $stmtDel->execute();
+                    $stmtDel->close();
+                }
+                $stmtItem = $conn->prepare('INSERT INTO sales_items (sale_id, med_id, sale_qty, tot_price) VALUES (?, ?, ?, ?)');
+                $stmtItem->bind_param('iiid', $sid, $mid, $newQty, $newTot);
+                $stmtItem->execute();
+                $stmtItem->close();
+                $conn->commit();
+
+                $conn->query("SET @p0 = $sid");
+                $conn->query('CALL `TOTAL_AMT`(@p0, @p1)');
+                $successMsg = 'Added ' . $qty . ' × ' . $medData['med_name'] . ' to Order #' . $sid . '.';
+            } catch (Throwable $e) {
+                $conn->rollback();
+                $error = 'Could not add medicine to order.';
+            }
+        }
+    }
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['step_qty']) && $sid > 0) {
+    if (!verify_csrf()) {
+        $error = 'Security check failed. Please try again.';
+    } else {
+        $mid = (int)($_POST['mid'] ?? 0);
+        $delta = (int)($_POST['delta'] ?? 0);
+        if ($mid > 0 && ($delta === 1 || $delta === -1)) {
+            $stmtEx = $conn->prepare('SELECT sale_qty FROM sales_items WHERE sale_id = ? AND med_id = ? LIMIT 1');
+            $stmtEx->bind_param('ii', $sid, $mid);
+            $stmtEx->execute();
+            $existing = $stmtEx->get_result()->fetch_assoc();
+            $stmtEx->close();
+
+            $stmtMed = $conn->prepare('SELECT med_name, med_qty, med_price FROM meds WHERE med_id = ? LIMIT 1');
             $stmtMed->bind_param('i', $mid);
             $stmtMed->execute();
             $medData = $stmtMed->get_result()->fetch_assoc();
             $stmtMed->close();
 
-            if (!$medData) {
-                $error = 'Please select a valid medicine.';
-            } elseif ($qty <= 0 || $qty > (int)$medData['med_qty']) {
-                $error = 'Invalid quantity. Available stock for ' . $medData['med_name'] . ' is ' . (int)$medData['med_qty'] . '.';
-            } else {
-                $totPrice = (float)$medData['med_price'] * $qty;
-                $stmtItem = $conn->prepare(
-                    'INSERT INTO sales_items (sale_id, med_id, sale_qty, tot_price) VALUES (?, ?, ?, ?)
-                     ON DUPLICATE KEY UPDATE sale_qty = sale_qty + VALUES(sale_qty), tot_price = tot_price + VALUES(tot_price)'
-                );
-                $stmtItem->bind_param('iiid', $sid, $mid, $qty, $totPrice);
-                if ($stmtItem->execute()) {
-                    $conn->query("SET @p0 = $sid");
-                    $conn->query('CALL `TOTAL_AMT`(@p0, @p1)');
-                    $successMsg = 'Added ' . $qty . ' × ' . $medData['med_name'] . ' to Order #' . $sid . '.';
+            if ($existing && $medData) {
+                $currentQty = (int)$existing['sale_qty'];
+                $newQty = $currentQty + $delta;
+                if ($delta > 0 && (int)$medData['med_qty'] < 1) {
+                    $error = 'No additional stock left for ' . $medData['med_name'] . '.';
                 } else {
-                    $error = 'Could not add medicine to order.';
+                    $conn->begin_transaction();
+                    try {
+                        $stmtDel = $conn->prepare('DELETE FROM sales_items WHERE sale_id = ? AND med_id = ?');
+                        $stmtDel->bind_param('ii', $sid, $mid);
+                        $stmtDel->execute();
+                        $stmtDel->close();
+
+                        if ($newQty > 0) {
+                            $newTot = round((float)$medData['med_price'] * $newQty, 2);
+                            $stmtIns = $conn->prepare('INSERT INTO sales_items (sale_id, med_id, sale_qty, tot_price) VALUES (?, ?, ?, ?)');
+                            $stmtIns->bind_param('iiid', $sid, $mid, $newQty, $newTot);
+                            $stmtIns->execute();
+                            $stmtIns->close();
+                        }
+                        $conn->commit();
+
+                        $conn->query("SET @p0 = $sid");
+                        $conn->query('CALL `TOTAL_AMT`(@p0, @p1)');
+                        $successMsg = $newQty > 0
+                            ? 'Updated ' . $medData['med_name'] . ' quantity to ' . $newQty . '.'
+                            : 'Removed ' . $medData['med_name'] . ' from Order #' . $sid . '.';
+                    } catch (Throwable $e) {
+                        $conn->rollback();
+                        $error = 'Could not update item quantity.';
+                    }
                 }
-                $stmtItem->close();
             }
         }
     }
@@ -120,7 +190,7 @@ if ($sid > 0) {
     if ($activeSale) {
         $_SESSION['active_pharm_sale_id'] = $sid;
         $stmtItems = $conn->prepare(
-            'SELECT si.med_id, m.med_name, m.med_price, si.sale_qty, si.tot_price
+            'SELECT si.med_id, m.med_name, m.med_price, m.med_qty AS stock_left, si.sale_qty, si.tot_price
              FROM sales_items si
              LEFT JOIN meds m ON m.med_id = si.med_id
              WHERE si.sale_id = ?'
@@ -189,52 +259,70 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
         <h2 class="card-title">2. Add Medicine to Order</h2>
       </div>
 
-      <form method="post" action="pharm-pos1.php<?= $sid > 0 ? '?sid=' . $sid : '' ?>" id="pharm-pos-med-form">
+      <form method="post" action="pharm-pos1.php<?= $sid > 0 ? '?sid=' . $sid : '' ?>" id="pharm-pos-med-form" data-validate>
         <?= csrf_field() ?>
         <input type="hidden" name="sid" value="<?= (int)$sid ?>">
+        <input type="hidden" id="medid" name="medid" value="<?= e($selectedMed['med_id'] ?? '') ?>">
 
-        <div class="form-field" style="margin-block-end: 1rem;">
+        <div class="form-field" style="margin-block-end: 0.75rem;">
+          <label for="med-quick-filter">Find Medicine</label>
+          <div class="search-box" style="max-inline-size: none;">
+            <span class="search-icon"><?= icon('search', 16) ?></span>
+            <input type="search" id="med-quick-filter" placeholder="Type name, category, or rack to narrow list..." autocomplete="off">
+          </div>
+        </div>
+
+        <div class="form-field" style="margin-block-end: 0.9rem;">
           <label for="med-select">Medicine <span class="req" aria-hidden="true">*</span></label>
-          <select id="med-select" name="med">
+          <select id="med-select" name="med" required>
             <option value="">Choose medicine...</option>
-            <?php foreach ($meds as $m): ?>
+            <?php foreach ($meds as $m):
+              $avail = (int)$m['med_qty'];
+            ?>
               <option value="<?= (int)$m['med_id'] ?>"
                       data-id="<?= (int)$m['med_id'] ?>"
+                      data-name="<?= e($m['med_name']) ?>"
                       data-cat="<?= e($m['category']) ?>"
                       data-loc="<?= e($m['location_rack']) ?>"
-                      data-qty="<?= (int)$m['med_qty'] ?>"
+                      data-qty="<?= $avail ?>"
                       data-price="<?= e($m['med_price']) ?>"
+                      <?= $avail <= 0 ? 'disabled' : '' ?>
                       <?= ($selectedMed && (int)$selectedMed['med_id'] === (int)$m['med_id']) ? ' selected' : '' ?>>
-                <?= e($m['med_name']) ?> (<?= (int)$m['med_qty'] ?> avail &bull; <?= e(format_currency($m['med_price'])) ?>)
+                <?= e($m['med_name']) ?> &mdash; <?= $avail <= 0 ? 'Out of stock' : ($avail . ' avail • ' . format_currency($m['med_price'])) ?>
               </option>
             <?php endforeach; ?>
           </select>
         </div>
 
-        <div class="form-grid" style="margin-block-end: 1rem;">
-          <div class="form-field">
-            <label for="medid">Medicine ID</label>
-            <input type="number" id="medid" name="medid" value="<?= e($selectedMed['med_id'] ?? '') ?>" readonly>
+        <div class="med-preview-card" id="med-preview"<?= $selectedMed ? '' : ' hidden' ?>>
+          <div class="med-preview-grid">
+            <div class="med-preview-stat">
+              <small>Category</small>
+              <strong id="preview-cat"><?= e($selectedMed['category'] ?? '—') ?></strong>
+            </div>
+            <div class="med-preview-stat">
+              <small>Rack</small>
+              <strong id="preview-loc"><?= e($selectedMed['location_rack'] ?? '—') ?></strong>
+            </div>
+            <div class="med-preview-stat">
+              <small>In Stock</small>
+              <strong id="preview-qty"><?= e($selectedMed['med_qty'] ?? '0') ?></strong>
+            </div>
+            <div class="med-preview-stat">
+              <small>Unit Price</small>
+              <strong id="preview-price"><?= $selectedMed ? e(format_currency($selectedMed['med_price'])) : '₹0.00' ?></strong>
+            </div>
           </div>
+        </div>
+
+        <div class="pos-qty-row">
           <div class="form-field">
-            <label for="mcat">Category</label>
-            <input type="text" id="mcat" name="mcat" value="<?= e($selectedMed['category'] ?? '') ?>" readonly>
+            <label for="mcqty">Quantity <span class="req" aria-hidden="true">*</span></label>
+            <input type="number" id="mcqty" name="mcqty" min="1" value="1" required>
           </div>
-          <div class="form-field">
-            <label for="mloc">Rack Location</label>
-            <input type="text" id="mloc" name="mloc" value="<?= e($selectedMed['location_rack'] ?? '') ?>" readonly>
-          </div>
-          <div class="form-field">
-            <label for="mqty">Available Stock</label>
-            <input type="number" id="mqty" name="mqty" value="<?= e($selectedMed['med_qty'] ?? '') ?>" readonly>
-          </div>
-          <div class="form-field">
-            <label for="mprice">Unit Price (₹)</label>
-            <input type="number" step="0.01" id="mprice" name="mprice" value="<?= e($selectedMed['med_price'] ?? '') ?>" readonly>
-          </div>
-          <div class="form-field">
-            <label for="mcqty">Quantity Required <span class="req" aria-hidden="true">*</span></label>
-            <input type="number" id="mcqty" name="mcqty" min="1" placeholder="1">
+          <div class="line-total-preview" id="line-total-preview" aria-live="polite">
+            <span>Line Total:</span>
+            <strong id="line-total-value">₹0.00</strong>
           </div>
         </div>
 
@@ -255,7 +343,7 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
       <h2 class="card-title">Current Order Summary</h2>
       <?php if ($activeSale): ?>
         <a href="pharm-pos2.php?sid=<?= (int)$activeSale['sale_id'] ?>" class="btn btn-primary btn-sm">
-          <?= icon('receipt', 16) ?><span>View Invoice &amp; Checkout</span>
+          <?= icon('receipt', 16) ?><span>Checkout &amp; Print</span>
         </a>
       <?php endif; ?>
     </div>
@@ -302,7 +390,25 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
               ?>
                 <tr>
                   <td><strong><?= e($item['med_name'] ?: ('Med #' . $item['med_id'])) ?></strong></td>
-                  <td class="num"><?= (int)$item['sale_qty'] ?></td>
+                  <td class="num">
+                    <div class="qty-stepper">
+                      <form method="post" action="pharm-pos1.php?sid=<?= (int)$activeSale['sale_id'] ?>" style="display:inline;">
+                        <?= csrf_field() ?>
+                        <input type="hidden" name="sid" value="<?= (int)$activeSale['sale_id'] ?>">
+                        <input type="hidden" name="mid" value="<?= (int)$item['med_id'] ?>">
+                        <input type="hidden" name="delta" value="-1">
+                        <button type="submit" name="step_qty" value="1" class="qty-step-btn" aria-label="Decrease quantity of <?= e($item['med_name']) ?>">&minus;</button>
+                      </form>
+                      <span><?= (int)$item['sale_qty'] ?></span>
+                      <form method="post" action="pharm-pos1.php?sid=<?= (int)$activeSale['sale_id'] ?>" style="display:inline;">
+                        <?= csrf_field() ?>
+                        <input type="hidden" name="sid" value="<?= (int)$activeSale['sale_id'] ?>">
+                        <input type="hidden" name="mid" value="<?= (int)$item['med_id'] ?>">
+                        <input type="hidden" name="delta" value="1">
+                        <button type="submit" name="step_qty" value="1" class="qty-step-btn"<?= (int)$item['stock_left'] <= 0 ? ' disabled' : '' ?> aria-label="Increase quantity of <?= e($item['med_name']) ?>">+</button>
+                      </form>
+                    </div>
+                  </td>
                   <td class="num"><?= e(format_currency($item['med_price'])) ?></td>
                   <td class="num"><strong><?= e(format_currency($item['tot_price'])) ?></strong></td>
                   <td>
@@ -327,7 +433,12 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
             <strong>Order Subtotal</strong>
             <div class="field-hint"><?= count($orderItems) ?> line item<?= count($orderItems) === 1 ? '' : 's' ?></div>
           </div>
-          <div class="invoice-total-amount"><?= e(format_currency($runningTotal)) ?></div>
+          <div style="display: flex; align-items: center; gap: 1rem; flex-wrap: wrap;">
+            <div class="invoice-total-amount"><?= e(format_currency($runningTotal)) ?></div>
+            <a href="pharm-pos2.php?sid=<?= (int)$activeSale['sale_id'] ?>" class="btn btn-primary">
+              <?= icon('check', 16) ?><span>Proceed to Checkout</span>
+            </a>
+          </div>
         </div>
       <?php endif; ?>
     <?php endif; ?>
@@ -337,27 +448,60 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
 <script>
   (function () {
     const sel = document.getElementById('med-select');
+    const filterInput = document.getElementById('med-quick-filter');
+    const preview = document.getElementById('med-preview');
+    const qtyInput = document.getElementById('mcqty');
+    const lineTotalEl = document.getElementById('line-total-value');
     if (!sel) return;
-    sel.addEventListener('change', () => {
+
+    const allOptions = [...sel.options].slice(1).map((opt) => ({
+      opt,
+      searchText: `${opt.dataset.name || ''} ${opt.dataset.cat || ''} ${opt.dataset.loc || ''} ${opt.dataset.id || ''}`.toLowerCase()
+    }));
+
+    const updateLineTotal = () => {
       const opt = sel.options[sel.selectedIndex];
+      const price = opt && opt.value ? parseFloat(opt.dataset.price || '0') : 0;
+      const qty = Math.max(0, parseInt(qtyInput?.value || '0', 10) || 0);
+      if (lineTotalEl) {
+        lineTotalEl.textContent = '₹' + (price * qty).toFixed(2);
+      }
+    };
+
+    const fill = () => {
+      const opt = sel.options[sel.selectedIndex];
+      const medIdInput = document.getElementById('medid');
       if (!opt || !opt.value) {
-        ['medid', 'mcat', 'mloc', 'mqty', 'mprice'].forEach((id) => {
-          const el = document.getElementById(id);
-          if (el) el.value = '';
-        });
+        if (medIdInput) medIdInput.value = '';
+        if (preview) preview.hidden = true;
+        updateLineTotal();
         return;
       }
-      document.getElementById('medid').value = opt.dataset.id || '';
-      document.getElementById('mcat').value = opt.dataset.cat || '';
-      document.getElementById('mloc').value = opt.dataset.loc || '';
-      document.getElementById('mqty').value = opt.dataset.qty || '';
-      document.getElementById('mprice').value = opt.dataset.price || '';
-      const qtyInput = document.getElementById('mcqty');
+      if (medIdInput) medIdInput.value = opt.dataset.id || '';
+      if (preview) preview.hidden = false;
+      document.getElementById('preview-cat').textContent = opt.dataset.cat || '—';
+      document.getElementById('preview-loc').textContent = opt.dataset.loc || '—';
+      document.getElementById('preview-qty').textContent = `${opt.dataset.qty || '0'} units`;
+      document.getElementById('preview-price').textContent = '₹' + (parseFloat(opt.dataset.price || '0')).toFixed(2);
       if (qtyInput) {
         qtyInput.max = opt.dataset.qty || '';
-        if (!qtyInput.value) qtyInput.value = '1';
+        if (!qtyInput.value || parseInt(qtyInput.value, 10) < 1) qtyInput.value = '1';
       }
-    });
+      updateLineTotal();
+    };
+
+    if (filterInput) {
+      filterInput.addEventListener('input', () => {
+        const term = filterInput.value.trim().toLowerCase();
+        allOptions.forEach(({ opt, searchText }) => {
+          opt.hidden = term !== '' && !searchText.includes(term);
+        });
+      });
+    }
+
+    sel.addEventListener('change', fill);
+    if (qtyInput) qtyInput.addEventListener('input', updateLineTotal);
+    fill();
   })();
 </script>
 

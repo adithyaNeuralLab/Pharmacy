@@ -43,6 +43,7 @@ render_page_start('Inventory Lookup', 'pharmacist', $ename, 'Search medicines by
         <div class="search-box" style="flex: 1 1 220px;">
           <span class="search-icon"><?= icon('search', 16) ?></span>
           <input type="search" id="pharm-inv-search" name="valuetosearch" value="<?= e($searchTerm) ?>" placeholder="Search medicine name, category, or rack..." aria-label="Search medicines" data-table-filter="pharm-inv-table">
+          <kbd class="search-kbd" aria-hidden="true">/</kbd>
         </div>
         <button type="submit" name="search" value="1" class="btn btn-primary">Search</button>
         <?php if ($searchTerm !== ''): ?>
@@ -51,6 +52,12 @@ render_page_start('Inventory Lookup', 'pharmacist', $ename, 'Search medicines by
       </form>
     </search>
     <div class="toolbar-meta">
+      <div class="filter-chips" data-filter-group="pharm-inv-table" role="group" aria-label="Filter by stock status">
+        <button type="button" class="chip-btn" data-filter-value="all" aria-pressed="true">All</button>
+        <button type="button" class="chip-btn" data-filter-value="healthy" aria-pressed="false">In Stock</button>
+        <button type="button" class="chip-btn" data-filter-value="low" aria-pressed="false">Low (&lt;50)</button>
+        <button type="button" class="chip-btn" data-filter-value="out" aria-pressed="false">Out</button>
+      </div>
       <span data-row-count="pharm-inv-table"><?= count($rows) ?> record<?= count($rows) === 1 ? '' : 's' ?></span>
     </div>
   </div>
@@ -75,8 +82,9 @@ render_page_start('Inventory Lookup', 'pharmacist', $ename, 'Search medicines by
           <?php foreach ($rows as $row):
             $qty = (int)$row['medqty'];
             $badgeClass = $qty <= 0 ? 'badge-danger' : ($qty < 50 ? 'badge-warning' : 'badge-success');
+            $rowStatus = $qty <= 0 ? 'out' : ($qty < 50 ? 'low' : 'healthy');
           ?>
-            <tr>
+            <tr data-status="<?= $rowStatus ?>">
               <td class="num" data-value="<?= (int)$row['medid'] ?>">#<?= (int)$row['medid'] ?></td>
               <td><strong><?= e($row['medname']) ?></strong></td>
               <td class="num" data-value="<?= $qty ?>"><span class="badge <?= $badgeClass ?>"><?= $qty ?> units</span></td>

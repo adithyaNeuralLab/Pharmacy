@@ -222,6 +222,16 @@ BEGIN
   WHERE `med_id` = NEW.med_id;
 END$$
 
+DROP TRIGGER IF EXISTS `trg_sales_items_after_update`$$
+CREATE TRIGGER `trg_sales_items_after_update`
+AFTER UPDATE ON `sales_items`
+FOR EACH ROW
+BEGIN
+  UPDATE `meds`
+  SET `med_qty` = GREATEST(0, `med_qty` - (NEW.sale_qty - OLD.sale_qty))
+  WHERE `med_id` = NEW.med_id;
+END$$
+
 DROP TRIGGER IF EXISTS `trg_sales_items_after_delete`$$
 CREATE TRIGGER `trg_sales_items_after_delete`
 AFTER DELETE ON `sales_items`
