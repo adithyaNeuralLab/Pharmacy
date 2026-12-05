@@ -67,6 +67,20 @@ function require_pharmacist(): void
     }
 }
 
+function require_authenticated(mysqli $conn): array
+{
+    $role = $_SESSION['role'] ?? '';
+    if (!empty($_SESSION['user']) && $role === 'admin') {
+        return ['role' => 'admin', 'label' => (string)$_SESSION['user'], 'is_admin' => true];
+    }
+    if (!empty($_SESSION['user']) && $role === 'pharmacist') {
+        return ['role' => 'pharmacist', 'label' => get_pharmacist_name($conn), 'is_admin' => false];
+    }
+    set_flash('warning', 'Please sign in to continue.');
+    header('Location: mainpage.php');
+    exit();
+}
+
 function get_pharmacist_name(mysqli $conn): string
 {
     $eid = (int)($_SESSION['user'] ?? 0);

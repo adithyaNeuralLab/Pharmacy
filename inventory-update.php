@@ -21,25 +21,56 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
         $cat = trim($_POST['cat'] ?? '');
         $price = (float)($_POST['sp'] ?? 0);
         $loc = trim($_POST['loc'] ?? '');
+        $barcode = trim($_POST['barcode'] ?? '');
+        $minStock = max(0, (int)($_POST['min_stock'] ?? 50));
+        $reorderQty = max(1, (int)($_POST['reorder_qty'] ?? 100));
+        $composition = trim($_POST['composition'] ?? '');
+        $contraindications = trim($_POST['contraindications'] ?? '');
+        $reqRx = isset($_POST['requires_rx']) ? 1 : 0;
+
+        $barcodeParam = $barcode !== '' ? $barcode : null;
+        $contraParam = $contraindications !== '' ? $contraindications : null;
 
         if ($name === '' || $qty < 0 || $cat === '' || $price < 0 || $loc === '') {
-            $error = 'All fields are required and numeric values cannot be negative.';
+            $error = 'All required fields must be valid and numeric values cannot be negative.';
         } else {
-            $stmt = $conn->prepare('UPDATE meds SET med_name = ?, med_qty = ?, category = ?, med_price = ?, location_rack = ? WHERE med_id = ?');
-            $stmt->bind_param('sisdsi', $name, $qty, $cat, $price, $loc, $id);
+            $stmt = $conn->prepare(
+                'UPDATE meds
+                 SET med_name = ?, med_qty = ?, category = ?, med_price = ?, location_rack = ?,
+                     barcode = ?, min_stock = ?, reorder_qty = ?, composition = ?, contraindications = ?, requires_rx = ?
+                 WHERE med_id = ?'
+            );
+            $stmt->bind_param(
+                'sisdssiissii',
+                $name,
+                $qty,
+                $cat,
+                $price,
+                $loc,
+                $barcodeParam,
+                $minStock,
+                $reorderQty,
+                $composition,
+                $contraParam,
+                $reqRx,
+                $id
+            );
             if ($stmt->execute()) {
                 $stmt->close();
                 $conn->close();
                 redirect_with_flash('inventory-view.php', 'success', 'Medicine "' . $name . '" updated successfully.');
             } else {
-                $error = 'Unable to update medicine details.';
+                $error = 'Unable to update medicine details. Ensure barcode is unique.';
                 $stmt->close();
             }
         }
     }
 }
 
-$stmt = $conn->prepare('SELECT med_id, med_name, med_qty, category, med_price, location_rack FROM meds WHERE med_id = ? LIMIT 1');
+$stmt = $conn->prepare(
+    'SELECT med_id, med_name, med_qty, category, med_price, location_rack, barcode, min_stock, reorder_qty, composition, contraindications, requires_rx
+     FROM meds WHERE med_id = ? LIMIT 1'
+);
 $stmt->bind_param('i', $id);
 $stmt->execute();
 $med = $stmt->get_result()->fetch_assoc();
@@ -73,8 +104,15 @@ render_page_start('Update Medicine', 'admin', (string)$_SESSION['user'], 'Edit m
       </div>
 
       <div class="form-field">
-        <label for="qty">Quantity <span class="req" aria-hidden="true">*</span></label>
-        <input type="number" id="qty" name="qty" min="0" value="<?= e($_POST['qty'] ?? $med['med_qty']) ?>" required>
+        <label for="barcode">Barcode (EAN / UPC)</label>
+        <div class="scan-bar">
+          <div class="search-box">
+            <span class="search-icon"><?= icon('scan', 16) ?></span>
+            <input type="text" id="barcode" name="barcode" value="<?= e($_POST['barcode'] ?? ($med['barcode'] ?? '')) ?>" placeholder="Scan or generate barcode" data-barcode-input autocomplete="off">
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" data-barcode-scan-btn="barcode" title="Scan with camera"><?= icon('camera', 15) ?><span>Scan</span></button>
+          <button type="button" class="btn btn-ghost btn-sm" data-generate-barcode="barcode">Generate</button>
+        </div>
       </div>
 
       <div class="form-field">
@@ -94,6 +132,11 @@ render_page_start('Update Medicine', 'admin', (string)$_SESSION['user'], 'Edit m
       </div>
 
       <div class="form-field">
+        <label for="qty">Quantity <span class="req" aria-hidden="true">*</span></label>
+        <input type="number" id="qty" name="qty" min="0" value="<?= e($_POST['qty'] ?? $med['med_qty']) ?>" required>
+      </div>
+
+      <div class="form-field">
         <label for="sp">Unit Price (₹) <span class="req" aria-hidden="true">*</span></label>
         <input type="number" id="sp" name="sp" step="0.01" min="0" value="<?= e($_POST['sp'] ?? $med['med_price']) ?>" required>
       </div>
@@ -101,6 +144,34 @@ render_page_start('Update Medicine', 'admin', (string)$_SESSION['user'], 'Edit m
       <div class="form-field">
         <label for="loc">Rack Location <span class="req" aria-hidden="true">*</span></label>
         <input type="text" id="loc" name="loc" value="<?= e($_POST['loc'] ?? $med['location_rack']) ?>" required>
+      </div>
+
+      <div class="form-field">
+        <label for="min_stock">Minimum Stock Alert <span class="req" aria-hidden="true">*</span></label>
+        <input type="number" id="min_stock" name="min_stock" min="0" value="<?= e($_POST['min_stock'] ?? $med['min_stock']) ?>" required>
+      </div>
+
+      <div class="form-field">
+        <label for="reorder_qty">Suggested Reorder Qty <span class="req" aria-hidden="true">*</span></label>
+        <input type="number" id="reorder_qty" name="reorder_qty" min="1" value="<?= e($_POST['reorder_qty'] ?? $med['reorder_qty']) ?>" required>
+      </div>
+
+      <div class="form-field">
+        <label for="composition">Active Composition</label>
+        <input type="text" id="composition" name="composition" value="<?= e($_POST['composition'] ?? $med['composition']) ?>">
+      </div>
+
+      <div class="form-field span-full">
+        <label for="contraindications">Contraindications &amp; Clinical Warnings</label>
+        <textarea id="contraindications" name="contraindications" rows="2"><?= e($_POST['contraindications'] ?? ($med['contraindications'] ?? '')) ?></textarea>
+      </div>
+
+      <div class="form-field span-full">
+        <?php $rxChecked = $_SERVER['REQUEST_METHOD'] === 'POST' ? isset($_POST['requires_rx']) : ((int)$med['requires_rx'] === 1); ?>
+        <label class="checkbox-inline" for="requires_rx">
+          <input type="checkbox" id="requires_rx" name="requires_rx" value="1"<?= $rxChecked ? ' checked' : '' ?>>
+          <span>Requires Valid Prescription (Rx)</span>
+        </label>
       </div>
     </div>
 

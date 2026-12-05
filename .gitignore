@@ -14,3 +14,7 @@ error_log
 # Dependencies
 vendor/
 node_modules/
+
+# User-uploaded prescriptions
+uploads/prescriptions/*
+!uploads/prescriptions/.gitkeep
