@@ -126,28 +126,28 @@ render_page_start('Admin Dashboard', 'admin', (string)$_SESSION['user'], 'Overvi
     <span class="action-tile-icon"><?= icon('cart', 22) ?></span>
     <span class="action-tile-body">
       <strong>Point of Sale</strong>
-      <span>Create a new customer invoice</span>
+      <span>Barcode &amp; FEFO checkout</span>
     </span>
   </a>
-  <a href="inventory-view.php" class="action-tile">
-    <span class="action-tile-icon"><?= icon('pill', 22) ?></span>
+  <a href="reorder-suggestions.php" class="action-tile">
+    <span class="action-tile-icon"><?= icon('sparkles', 22) ?></span>
     <span class="action-tile-body">
-      <strong>Manage Inventory</strong>
-      <span>Browse, search &amp; update stock</span>
+      <strong>Reorder Suggestions</strong>
+      <span>Auto-generate supplier POs</span>
     </span>
   </a>
-  <a href="purchase-add.php" class="action-tile">
-    <span class="action-tile-icon"><?= icon('package', 22) ?></span>
+  <a href="prescriptions.php" class="action-tile">
+    <span class="action-tile-icon"><?= icon('file-text', 22) ?></span>
     <span class="action-tile-body">
-      <strong>Record Purchase</strong>
-      <span>Restock from suppliers</span>
+      <strong>Digital Prescriptions</strong>
+      <span>Upload, verify &amp; dispense</span>
     </span>
   </a>
-  <a href="salesreport.php" class="action-tile">
-    <span class="action-tile-icon"><?= icon('receipt', 22) ?></span>
+  <a href="drug-interactions.php" class="action-tile">
+    <span class="action-tile-icon"><?= icon('shield-alert', 22) ?></span>
     <span class="action-tile-body">
-      <strong>Transactions Report</strong>
-      <span>View profit &amp; date-range totals</span>
+      <strong>Interaction Checker</strong>
+      <span>Screen drug combinations</span>
     </span>
   </a>
 </section>

@@ -28,13 +28,25 @@ function nav_sections_for_role(string $role): array
                 ],
             ],
             [
-                'heading' => 'Catalog & Supply',
+                'heading' => 'Inventory & Supply',
                 'items' => [
                     [
                         'label' => 'Medicines',
                         'href' => 'inventory-view.php',
                         'icon' => 'pill',
                         'matches' => ['inventory-view.php', 'inventory-add.php', 'inventory-update.php'],
+                    ],
+                    [
+                        'label' => 'Batches & FEFO',
+                        'href' => 'batches.php',
+                        'icon' => 'layers',
+                        'matches' => ['batches.php'],
+                    ],
+                    [
+                        'label' => 'Purchase Orders',
+                        'href' => 'purchase-orders.php',
+                        'icon' => 'clipboard-check',
+                        'matches' => ['purchase-orders.php', 'po-view.php'],
                     ],
                     [
                         'label' => 'Stock Purchases',
@@ -51,8 +63,26 @@ function nav_sections_for_role(string $role): array
                 ],
             ],
             [
-                'heading' => 'Sales & People',
+                'heading' => 'Clinical & Sales',
                 'items' => [
+                    [
+                        'label' => 'Prescriptions',
+                        'href' => 'prescriptions.php',
+                        'icon' => 'file-text',
+                        'matches' => ['prescriptions.php'],
+                    ],
+                    [
+                        'label' => 'Interaction Checker',
+                        'href' => 'drug-interactions.php',
+                        'icon' => 'shield-alert',
+                        'matches' => ['drug-interactions.php'],
+                    ],
+                    [
+                        'label' => 'Returns & Refunds',
+                        'href' => 'returns.php',
+                        'icon' => 'repeat',
+                        'matches' => ['returns.php'],
+                    ],
                     [
                         'label' => 'Sales Invoices',
                         'href' => 'sales-view.php',
@@ -72,6 +102,12 @@ function nav_sections_for_role(string $role): array
                         'matches' => ['customer-view.php', 'customer-add.php', 'customer-update.php'],
                     ],
                     [
+                        'label' => 'Loyalty Program',
+                        'href' => 'loyalty.php',
+                        'icon' => 'award',
+                        'matches' => ['loyalty.php'],
+                    ],
+                    [
                         'label' => 'Employees',
                         'href' => 'employee-view.php',
                         'icon' => 'users',
@@ -82,6 +118,12 @@ function nav_sections_for_role(string $role): array
             [
                 'heading' => 'Analytics & Alerts',
                 'items' => [
+                    [
+                        'label' => 'Reorder Suggestions',
+                        'href' => 'reorder-suggestions.php',
+                        'icon' => 'sparkles',
+                        'matches' => ['reorder-suggestions.php'],
+                    ],
                     [
                         'label' => 'Low Stock Alerts',
                         'href' => 'stockreport.php',
@@ -127,16 +169,46 @@ function nav_sections_for_role(string $role): array
                     'icon' => 'pill',
                     'matches' => ['pharm-inventory.php'],
                 ],
+                [
+                    'label' => 'Batches & FEFO',
+                    'href' => 'batches.php',
+                    'icon' => 'layers',
+                    'matches' => ['batches.php'],
+                ],
             ],
         ],
         [
-            'heading' => 'Records',
+            'heading' => 'Clinical & Records',
             'items' => [
+                [
+                    'label' => 'Prescriptions',
+                    'href' => 'prescriptions.php',
+                    'icon' => 'file-text',
+                    'matches' => ['prescriptions.php'],
+                ],
+                [
+                    'label' => 'Interaction Checker',
+                    'href' => 'drug-interactions.php',
+                    'icon' => 'shield-alert',
+                    'matches' => ['drug-interactions.php'],
+                ],
+                [
+                    'label' => 'Returns & Refunds',
+                    'href' => 'returns.php',
+                    'icon' => 'repeat',
+                    'matches' => ['returns.php'],
+                ],
                 [
                     'label' => 'Customers',
                     'href' => 'pharm-customer-view.php',
                     'icon' => 'user-check',
                     'matches' => ['pharm-customer-view.php', 'pharm-customer.php'],
+                ],
+                [
+                    'label' => 'Loyalty Program',
+                    'href' => 'loyalty.php',
+                    'icon' => 'award',
+                    'matches' => ['loyalty.php'],
                 ],
                 [
                     'label' => 'My Sales History',

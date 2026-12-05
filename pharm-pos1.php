@@ -2,6 +2,7 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_pharmacist();
 $ename = get_pharmacist_name($conn);
@@ -16,20 +17,28 @@ if (isset($_GET['new'])) {
     $sid = 0;
 }
 
+$preselectCid = (int)($_GET['cid'] ?? 0);
+$preselectRxId = (int)($_GET['rx_id'] ?? 0);
+if ($preselectRxId > 0 && isset($_GET['cid'])) {
+    $sid = 0;
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['custadd'])) {
     if (!verify_csrf()) {
         $error = 'Security check failed. Please try again.';
     } else {
         $cid = (int)($_POST['cid'] ?? 0);
+        $rxId = (int)($_POST['rx_id'] ?? 0);
+        $rxParam = $rxId > 0 ? $rxId : null;
         if ($cid <= 0) {
             $error = 'Please select a valid customer to start a sale.';
         } else {
-            $stmtIns = $conn->prepare('INSERT INTO sales (c_id, e_id) VALUES (?, ?)');
-            $stmtIns->bind_param('ii', $cid, $eid);
+            $stmtIns = $conn->prepare('INSERT INTO sales (c_id, rx_id, e_id) VALUES (?, ?, ?)');
+            $stmtIns->bind_param('iii', $cid, $rxParam, $eid);
             if ($stmtIns->execute()) {
                 $sid = (int)$conn->insert_id;
                 $_SESSION['active_pharm_sale_id'] = $sid;
-                $successMsg = 'Started new order #' . $sid . '. Now select medicines to add.';
+                $successMsg = 'Started new order #' . $sid . ($rxParam ? ' (linked to Rx #' . $rxParam . ')' : '') . '. Now select or scan medicines.';
             } else {
                 $error = 'Could not start sale for the selected customer.';
             }
@@ -58,7 +67,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
         } elseif ($qty <= 0 || $qty > (int)$medData['med_qty']) {
             $error = 'Invalid quantity. Available stock for ' . $medData['med_name'] . ' is ' . (int)$medData['med_qty'] . '.';
         } else {
-            $stmtEx = $conn->prepare('SELECT sale_qty, tot_price FROM sales_items WHERE sale_id = ? AND med_id = ? LIMIT 1');
+            $stmtEx = $conn->prepare('SELECT sale_qty, tot_price, batch_no FROM sales_items WHERE sale_id = ? AND med_id = ? LIMIT 1');
             $stmtEx->bind_param('ii', $sid, $mid);
             $stmtEx->execute();
             $existing = $stmtEx->get_result()->fetch_assoc();
@@ -74,16 +83,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
                     $stmtDel->bind_param('ii', $sid, $mid);
                     $stmtDel->execute();
                     $stmtDel->close();
+                    fefo_restore_stock($conn, $mid, (int)$existing['sale_qty'], $existing['batch_no']);
                 }
-                $stmtItem = $conn->prepare('INSERT INTO sales_items (sale_id, med_id, sale_qty, tot_price) VALUES (?, ?, ?, ?)');
-                $stmtItem->bind_param('iiid', $sid, $mid, $newQty, $newTot);
+                $allocatedBatch = fefo_allocate_stock($conn, $mid, $newQty);
+                $stmtItem = $conn->prepare('INSERT INTO sales_items (sale_id, med_id, sale_qty, tot_price, batch_no) VALUES (?, ?, ?, ?, ?)');
+                $stmtItem->bind_param('iiids', $sid, $mid, $newQty, $newTot, $allocatedBatch);
                 $stmtItem->execute();
                 $stmtItem->close();
                 $conn->commit();
 
                 $conn->query("SET @p0 = $sid");
                 $conn->query('CALL `TOTAL_AMT`(@p0, @p1)');
-                $successMsg = 'Added ' . $qty . ' × ' . $medData['med_name'] . ' to Order #' . $sid . '.';
+                $batchNote = $allocatedBatch ? (' (FEFO Batch: ' . $allocatedBatch . ')') : '';
+                $successMsg = 'Added ' . $qty . ' × ' . $medData['med_name'] . ' to Order #' . $sid . $batchNote . '.';
             } catch (Throwable $e) {
                 $conn->rollback();
                 $error = 'Could not add medicine to order.';
@@ -99,7 +111,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['step_qty']) && $sid >
         $mid = (int)($_POST['mid'] ?? 0);
         $delta = (int)($_POST['delta'] ?? 0);
         if ($mid > 0 && ($delta === 1 || $delta === -1)) {
-            $stmtEx = $conn->prepare('SELECT sale_qty FROM sales_items WHERE sale_id = ? AND med_id = ? LIMIT 1');
+            $stmtEx = $conn->prepare('SELECT sale_qty, batch_no FROM sales_items WHERE sale_id = ? AND med_id = ? LIMIT 1');
             $stmtEx->bind_param('ii', $sid, $mid);
             $stmtEx->execute();
             $existing = $stmtEx->get_result()->fetch_assoc();
@@ -123,11 +135,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['step_qty']) && $sid >
                         $stmtDel->bind_param('ii', $sid, $mid);
                         $stmtDel->execute();
                         $stmtDel->close();
+                        fefo_restore_stock($conn, $mid, $currentQty, $existing['batch_no']);
 
                         if ($newQty > 0) {
                             $newTot = round((float)$medData['med_price'] * $newQty, 2);
-                            $stmtIns = $conn->prepare('INSERT INTO sales_items (sale_id, med_id, sale_qty, tot_price) VALUES (?, ?, ?, ?)');
-                            $stmtIns->bind_param('iiid', $sid, $mid, $newQty, $newTot);
+                            $allocatedBatch = fefo_allocate_stock($conn, $mid, $newQty);
+                            $stmtIns = $conn->prepare('INSERT INTO sales_items (sale_id, med_id, sale_qty, tot_price, batch_no) VALUES (?, ?, ?, ?, ?)');
+                            $stmtIns->bind_param('iiids', $sid, $mid, $newQty, $newTot, $allocatedBatch);
                             $stmtIns->execute();
                             $stmtIns->close();
                         }
@@ -149,18 +163,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['step_qty']) && $sid >
 }
 
 $customers = [];
-if ($cRes = $conn->query('SELECT c_id, c_fname, c_lname, c_phno FROM customer ORDER BY c_fname ASC, c_lname ASC')) {
+if ($cRes = $conn->query('SELECT c_id, c_fname, c_lname, c_phno, loyalty_points FROM customer ORDER BY c_fname ASC, c_lname ASC')) {
     while ($c = $cRes->fetch_assoc()) {
         $customers[] = $c;
     }
 }
 
+$verifiedRxList = [];
+if ($rRes = $conn->query("SELECT rx_id, c_id, doctor_name, rx_date FROM prescriptions WHERE status = 'Verified' ORDER BY rx_id DESC")) {
+    while ($r = $rRes->fetch_assoc()) {
+        $verifiedRxList[] = $r;
+    }
+}
+
 $meds = [];
-if ($mRes = $conn->query('SELECT med_id, med_name, med_qty, category, med_price, location_rack FROM meds ORDER BY med_name ASC')) {
+if ($mRes = $conn->query('SELECT med_id, med_name, med_qty, category, med_price, location_rack, barcode, composition, contraindications, requires_rx FROM meds ORDER BY med_name ASC')) {
     while ($m = $mRes->fetch_assoc()) {
         $meds[] = $m;
     }
 }
+$fefoMap = fefo_next_batches_map($conn);
 
 $selectedMed = null;
 if (isset($_POST['search']) && !empty($_POST['med'])) {
@@ -175,9 +197,11 @@ if (isset($_POST['search']) && !empty($_POST['med'])) {
 
 $activeSale = null;
 $orderItems = [];
+$orderInteractions = [];
+$hasRxMed = false;
 if ($sid > 0) {
     $stmtSale = $conn->prepare(
-        "SELECT s.sale_id, s.c_id, CONCAT(c.c_fname, ' ', c.c_lname) AS customer_name, s.s_date, s.total_amt
+        "SELECT s.sale_id, s.c_id, s.rx_id, CONCAT(c.c_fname, ' ', c.c_lname) AS customer_name, c.loyalty_points, s.s_date, s.total_amt
          FROM sales s
          LEFT JOIN customer c ON c.c_id = s.c_id
          WHERE s.sale_id = ? LIMIT 1"
@@ -190,7 +214,7 @@ if ($sid > 0) {
     if ($activeSale) {
         $_SESSION['active_pharm_sale_id'] = $sid;
         $stmtItems = $conn->prepare(
-            'SELECT si.med_id, m.med_name, m.med_price, m.med_qty AS stock_left, si.sale_qty, si.tot_price
+            'SELECT si.med_id, m.med_name, m.med_price, m.med_qty AS stock_left, m.requires_rx, si.sale_qty, si.tot_price, si.batch_no
              FROM sales_items si
              LEFT JOIN meds m ON m.med_id = si.med_id
              WHERE si.sale_id = ?'
@@ -199,9 +223,13 @@ if ($sid > 0) {
         $stmtItems->execute();
         $resItems = $stmtItems->get_result();
         while ($it = $resItems->fetch_assoc()) {
+            if ((int)$it['requires_rx'] === 1) {
+                $hasRxMed = true;
+            }
             $orderItems[] = $it;
         }
         $stmtItems->close();
+        $orderInteractions = check_drug_interactions($conn, array_column($orderItems, 'med_id'));
     } else {
         $sid = 0;
         unset($_SESSION['active_pharm_sale_id']);
@@ -211,7 +239,7 @@ if ($sid > 0) {
 $headerBtn = $sid > 0
     ? '<a href="pharm-pos1.php?new=1" class="btn btn-secondary btn-sm">' . icon('plus', 16) . '<span>Start Fresh Order</span></a>'
     : '';
-render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add medicines, and generate a receipt', $headerBtn);
+render_page_start('Point of Sale', 'pharmacist', $ename, 'Barcode scanning, FEFO batch dispensing, live interaction checks, and loyalty billing', $headerBtn);
 ?>
 
 <?php if ($error !== ''): ?>
@@ -226,7 +254,7 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
   <div class="stack-lg">
     <section class="card">
       <div class="card-header">
-        <h2 class="card-title">1. Customer &amp; Order</h2>
+        <h2 class="card-title">1. Customer &amp; Prescription</h2>
         <?php if ($activeSale): ?>
           <span class="badge badge-success">Active Order #<?= (int)$activeSale['sale_id'] ?></span>
         <?php endif; ?>
@@ -234,17 +262,34 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
 
       <form method="post" action="pharm-pos1.php">
         <?= csrf_field() ?>
-        <div class="form-field" style="margin-block-end: 0.9rem;">
+        <div class="form-field" style="margin-block-end: 0.75rem;">
           <label for="cid">Select Customer <span class="req" aria-hidden="true">*</span></label>
           <select id="cid" name="cid" required>
             <option value="">Choose a customer...</option>
-            <?php foreach ($customers as $c): ?>
-              <option value="<?= (int)$c['c_id'] ?>"<?= ($activeSale && (int)$activeSale['c_id'] === (int)$c['c_id']) ? ' selected' : '' ?>>
-                <?= e($c['c_fname'] . ' ' . $c['c_lname']) ?> (#<?= (int)$c['c_id'] ?> &bull; <?= e($c['c_phno']) ?>)
+            <?php foreach ($customers as $c):
+              $isSel = ($activeSale && (int)$activeSale['c_id'] === (int)$c['c_id']) || (!$activeSale && $preselectCid === (int)$c['c_id']);
+            ?>
+              <option value="<?= (int)$c['c_id'] ?>"<?= $isSel ? ' selected' : '' ?>>
+                <?= e($c['c_fname'] . ' ' . $c['c_lname']) ?> (#<?= (int)$c['c_id'] ?> &bull; <?= (int)$c['loyalty_points'] ?> pts)
               </option>
             <?php endforeach; ?>
           </select>
         </div>
+
+        <div class="form-field" style="margin-block-end: 0.9rem;">
+          <label for="rx_id">Link Verified Prescription (Optional)</label>
+          <select id="rx_id" name="rx_id">
+            <option value="">Walk-in / No prescription linked</option>
+            <?php foreach ($verifiedRxList as $rx):
+              $rxSel = ($activeSale && (int)($activeSale['rx_id'] ?? 0) === (int)$rx['rx_id']) || (!$activeSale && $preselectRxId === (int)$rx['rx_id']);
+            ?>
+              <option value="<?= (int)$rx['rx_id'] ?>"<?= $rxSel ? ' selected' : '' ?>>
+                Rx #<?= (int)$rx['rx_id'] ?> &bull; <?= e($rx['doctor_name']) ?> (<?= e($rx['rx_date']) ?>)
+              </option>
+            <?php endforeach; ?>
+          </select>
+        </div>
+
         <div style="display: flex; gap: 0.65rem; flex-wrap: wrap;">
           <button type="submit" name="custadd" value="1" class="btn btn-primary">
             <?= $activeSale ? 'Start Another Sale' : 'Start New Sale' ?>
@@ -256,7 +301,7 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
 
     <section class="card">
       <div class="card-header">
-        <h2 class="card-title">2. Add Medicine to Order</h2>
+        <h2 class="card-title">2. Scan or Add Medicine (FEFO)</h2>
       </div>
 
       <form method="post" action="pharm-pos1.php<?= $sid > 0 ? '?sid=' . $sid : '' ?>" id="pharm-pos-med-form" data-validate>
@@ -265,10 +310,15 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
         <input type="hidden" id="medid" name="medid" value="<?= e($selectedMed['med_id'] ?? '') ?>">
 
         <div class="form-field" style="margin-block-end: 0.75rem;">
-          <label for="med-quick-filter">Find Medicine</label>
-          <div class="search-box" style="max-inline-size: none;">
-            <span class="search-icon"><?= icon('search', 16) ?></span>
-            <input type="search" id="med-quick-filter" placeholder="Type name, category, or rack to narrow list..." autocomplete="off">
+          <label for="med-quick-filter">Scan Barcode or Filter Medicine</label>
+          <div class="scan-bar">
+            <div class="search-box">
+              <span class="search-icon"><?= icon('scan', 16) ?></span>
+              <input type="search" id="med-quick-filter" placeholder="Scan barcode or type name, rack, composition..." data-barcode-input autocomplete="off">
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" data-barcode-scan-btn="med-quick-filter" title="Scan barcode with camera">
+              <?= icon('camera', 15) ?><span>Scan</span>
+            </button>
           </div>
         </div>
 
@@ -278,6 +328,8 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
             <option value="">Choose medicine...</option>
             <?php foreach ($meds as $m):
               $avail = (int)$m['med_qty'];
+              $fefo = $fefoMap[(int)$m['med_id']] ?? null;
+              $batchLabel = $fefo ? ($fefo['batch_no'] . ' (Exp ' . $fefo['exp_date'] . ')') : 'General Stock';
             ?>
               <option value="<?= (int)$m['med_id'] ?>"
                       data-id="<?= (int)$m['med_id'] ?>"
@@ -286,6 +338,11 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
                       data-loc="<?= e($m['location_rack']) ?>"
                       data-qty="<?= $avail ?>"
                       data-price="<?= e($m['med_price']) ?>"
+                      data-barcode="<?= e($m['barcode'] ?? '') ?>"
+                      data-batch="<?= e($batchLabel) ?>"
+                      data-comp="<?= e($m['composition'] ?? '') ?>"
+                      data-contra="<?= e($m['contraindications'] ?? '') ?>"
+                      data-rx="<?= (int)$m['requires_rx'] ?>"
                       <?= $avail <= 0 ? 'disabled' : '' ?>
                       <?= ($selectedMed && (int)$selectedMed['med_id'] === (int)$m['med_id']) ? ' selected' : '' ?>>
                 <?= e($m['med_name']) ?> &mdash; <?= $avail <= 0 ? 'Out of stock' : ($avail . ' avail • ' . format_currency($m['med_price'])) ?>
@@ -297,12 +354,12 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
         <div class="med-preview-card" id="med-preview"<?= $selectedMed ? '' : ' hidden' ?>>
           <div class="med-preview-grid">
             <div class="med-preview-stat">
-              <small>Category</small>
-              <strong id="preview-cat"><?= e($selectedMed['category'] ?? '—') ?></strong>
+              <small>Rack / Cat</small>
+              <strong id="preview-loc"><?= e(($selectedMed['location_rack'] ?? '—') . ' • ' . ($selectedMed['category'] ?? '')) ?></strong>
             </div>
             <div class="med-preview-stat">
-              <small>Rack</small>
-              <strong id="preview-loc"><?= e($selectedMed['location_rack'] ?? '—') ?></strong>
+              <small>Next FEFO Batch</small>
+              <strong id="preview-batch">—</strong>
             </div>
             <div class="med-preview-stat">
               <small>In Stock</small>
@@ -313,6 +370,7 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
               <strong id="preview-price"><?= $selectedMed ? e(format_currency($selectedMed['med_price'])) : '₹0.00' ?></strong>
             </div>
           </div>
+          <div id="preview-clinical" class="field-hint" style="margin-block-start: 0.6rem;"></div>
         </div>
 
         <div class="pos-qty-row">
@@ -363,16 +421,48 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
           <strong><?= e($activeSale['customer_name'] ?: ('Customer #' . $activeSale['c_id'])) ?></strong>
         </div>
         <div class="invoice-meta-item">
-          <small>Date</small>
-          <strong><?= e($activeSale['s_date']) ?></strong>
+          <small>Loyalty Balance</small>
+          <strong><?= (int)($activeSale['loyalty_points'] ?? 0) ?> pts</strong>
+        </div>
+        <div class="invoice-meta-item">
+          <small>Prescription</small>
+          <strong><?= !empty($activeSale['rx_id']) ? ('Rx #' . (int)$activeSale['rx_id']) : 'None' ?></strong>
         </div>
       </div>
 
+      <?php if (!empty($orderInteractions)):
+        $hasSevere = false;
+        foreach ($orderInteractions as $oi) {
+            if ($oi['severity'] === 'Severe') $hasSevere = true;
+        }
+      ?>
+        <div class="clinical-warning-card<?= $hasSevere ? ' is-severe' : '' ?>" role="alert">
+          <div class="clinical-warning-title">
+            <?= icon('shield-alert', 18) ?>
+            <span>Drug Interaction Alert (<?= count($orderInteractions) ?>)</span>
+          </div>
+          <ul class="clinical-warning-list">
+            <?php foreach ($orderInteractions as $oi): ?>
+              <li>
+                <strong>[<?= e($oi['severity']) ?>] <?= e($oi['med1_name']) ?> + <?= e($oi['med2_name']) ?>:</strong>
+                <?= e($oi['description']) ?>
+              </li>
+            <?php endforeach; ?>
+          </ul>
+        </div>
+      <?php endif; ?>
+
+      <?php if ($hasRxMed && empty($activeSale['rx_id'])): ?>
+        <div class="alert alert-warning" role="status">
+          <span>This order includes prescription-only (Rx) medicine. <a href="prescriptions.php">Verify &amp; link a digital prescription</a>.</span>
+        </div>
+      <?php endif; ?>
+
       <div class="table-wrapper" tabindex="0" role="region" aria-label="Current order items">
-        <table class="data-table" style="min-inline-size: 460px;">
+        <table class="data-table" style="min-inline-size: 480px;">
           <thead>
             <tr>
-              <th scope="col">Medicine</th>
+              <th scope="col">Medicine &amp; FEFO Batch</th>
               <th scope="col">Qty</th>
               <th scope="col">Unit Price</th>
               <th scope="col">Total</th>
@@ -389,7 +479,13 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
                 $runningTotal += (float)$item['tot_price'];
               ?>
                 <tr>
-                  <td><strong><?= e($item['med_name'] ?: ('Med #' . $item['med_id'])) ?></strong></td>
+                  <td>
+                    <strong><?= e($item['med_name'] ?: ('Med #' . $item['med_id'])) ?></strong>
+                    <?php if ((int)$item['requires_rx'] === 1): ?><span class="badge badge-info">Rx</span><?php endif; ?>
+                    <?php if (!empty($item['batch_no'])): ?>
+                      <div class="field-hint">Batch: <code><?= e($item['batch_no']) ?></code></div>
+                    <?php endif; ?>
+                  </td>
                   <td class="num">
                     <div class="qty-stepper">
                       <form method="post" action="pharm-pos1.php?sid=<?= (int)$activeSale['sale_id'] ?>" style="display:inline;">
@@ -456,7 +552,9 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
 
     const allOptions = [...sel.options].slice(1).map((opt) => ({
       opt,
-      searchText: `${opt.dataset.name || ''} ${opt.dataset.cat || ''} ${opt.dataset.loc || ''} ${opt.dataset.id || ''}`.toLowerCase()
+      barcode: (opt.dataset.barcode || '').toLowerCase(),
+      id: (opt.dataset.id || '').toLowerCase(),
+      searchText: `${opt.dataset.name || ''} ${opt.dataset.cat || ''} ${opt.dataset.loc || ''} ${opt.dataset.id || ''} ${opt.dataset.barcode || ''} ${opt.dataset.comp || ''}`.toLowerCase()
     }));
 
     const updateLineTotal = () => {
@@ -479,10 +577,20 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
       }
       if (medIdInput) medIdInput.value = opt.dataset.id || '';
       if (preview) preview.hidden = false;
-      document.getElementById('preview-cat').textContent = opt.dataset.cat || '—';
-      document.getElementById('preview-loc').textContent = opt.dataset.loc || '—';
+      document.getElementById('preview-loc').textContent = `${opt.dataset.loc || '—'} • ${opt.dataset.cat || ''}`;
+      document.getElementById('preview-batch').textContent = opt.dataset.batch || 'General Stock';
       document.getElementById('preview-qty').textContent = `${opt.dataset.qty || '0'} units`;
       document.getElementById('preview-price').textContent = '₹' + (parseFloat(opt.dataset.price || '0')).toFixed(2);
+
+      const clinEl = document.getElementById('preview-clinical');
+      if (clinEl) {
+        const parts = [];
+        if (opt.dataset.rx === '1') parts.push('Rx Required');
+        if (opt.dataset.comp) parts.push('Comp: ' + opt.dataset.comp);
+        if (opt.dataset.contra) parts.push('Warn: ' + opt.dataset.contra);
+        clinEl.textContent = parts.join(' | ');
+      }
+
       if (qtyInput) {
         qtyInput.max = opt.dataset.qty || '';
         if (!qtyInput.value || parseInt(qtyInput.value, 10) < 1) qtyInput.value = '1';
@@ -490,12 +598,31 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Select a customer, add
       updateLineTotal();
     };
 
+    const matchBarcode = (rawCode) => {
+      const code = String(rawCode || '').trim().toLowerCase();
+      if (!code) return false;
+      const hit = allOptions.find((o) => !o.opt.disabled && (o.barcode === code || o.id === code));
+      if (hit) {
+        allOptions.forEach((o) => { o.opt.hidden = false; });
+        sel.value = hit.opt.value;
+        fill();
+        if (qtyInput) qtyInput.focus();
+        return true;
+      }
+      return false;
+    };
+
     if (filterInput) {
       filterInput.addEventListener('input', () => {
         const term = filterInput.value.trim().toLowerCase();
-        allOptions.forEach(({ opt, searchText }) => {
-          opt.hidden = term !== '' && !searchText.includes(term);
-        });
+        if (!matchBarcode(term)) {
+          allOptions.forEach(({ opt, searchText }) => {
+            opt.hidden = term !== '' && !searchText.includes(term);
+          });
+        }
+      });
+      filterInput.addEventListener('barcode:detected', (e) => {
+        matchBarcode(e.detail?.code || filterInput.value);
       });
     }
 

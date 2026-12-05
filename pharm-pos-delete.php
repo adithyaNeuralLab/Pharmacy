@@ -1,6 +1,7 @@
 <?php
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_pharmacist();
 
@@ -16,14 +17,23 @@ if ($slid <= 0 || $mid <= 0) {
     redirect_with_flash($returnTarget, 'error', 'Invalid sale item.');
 }
 
-$stmt = $conn->prepare('DELETE FROM sales_items WHERE sale_id = ? AND med_id = ?');
-$stmt->bind_param('ii', $slid, $mid);
-if ($stmt->execute() && $stmt->affected_rows > 0) {
+$stmtGet = $conn->prepare('SELECT sale_qty, batch_no FROM sales_items WHERE sale_id = ? AND med_id = ? LIMIT 1');
+$stmtGet->bind_param('ii', $slid, $mid);
+$stmtGet->execute();
+$itemRow = $stmtGet->get_result()->fetch_assoc();
+$stmtGet->close();
+
+if ($itemRow) {
+    $stmt = $conn->prepare('DELETE FROM sales_items WHERE sale_id = ? AND med_id = ?');
+    $stmt->bind_param('ii', $slid, $mid);
+    if ($stmt->execute() && $stmt->affected_rows > 0) {
+        $stmt->close();
+        fefo_restore_stock($conn, $mid, (int)$itemRow['sale_qty'], $itemRow['batch_no']);
+        $conn->close();
+        redirect_with_flash($returnTarget . '?sid=' . $slid, 'success', 'Item removed from order and batch stock restored.');
+    }
     $stmt->close();
-    $conn->close();
-    redirect_with_flash($returnTarget . '?sid=' . $slid, 'success', 'Item removed from order and stock restored.');
 }
 
-$stmt->close();
 $conn->close();
 redirect_with_flash($returnTarget . '?sid=' . $slid, 'error', 'Item not found in order.');
