@@ -1,92 +1,105 @@
 <?php
 /**
- * Shared application shell: head, skip-link, responsive sidebar/drawer, topbar, and flash banner.
+ * Shared application shell: head, skip-link, clean sectioned sidebar/drawer, topbar, and flash banner.
  */
 
 require_once __DIR__ . '/auth.php';
 require_once __DIR__ . '/icons.php';
 
-function nav_groups_for_role(string $role): array
+function nav_sections_for_role(string $role): array
 {
     if ($role === 'admin') {
         return [
             [
-                'type' => 'link',
-                'label' => 'Dashboard',
-                'href' => 'adminmainpage.php',
-                'icon' => 'dashboard',
-                'matches' => ['adminmainpage.php'],
-            ],
-            [
-                'type' => 'group',
-                'id' => 'nav-inventory',
-                'label' => 'Inventory',
-                'icon' => 'pill',
+                'heading' => 'Workspace',
                 'items' => [
-                    ['label' => 'Manage Inventory', 'href' => 'inventory-view.php', 'matches' => ['inventory-view.php', 'inventory-update.php']],
-                    ['label' => 'Add New Medicine', 'href' => 'inventory-add.php', 'matches' => ['inventory-add.php']],
+                    [
+                        'label' => 'Dashboard',
+                        'href' => 'adminmainpage.php',
+                        'icon' => 'dashboard',
+                        'matches' => ['adminmainpage.php'],
+                    ],
+                    [
+                        'label' => 'Point of Sale',
+                        'href' => 'pos1.php',
+                        'icon' => 'cart',
+                        'matches' => ['pos1.php', 'pos2.php'],
+                    ],
                 ],
             ],
             [
-                'type' => 'group',
-                'id' => 'nav-suppliers',
-                'label' => 'Suppliers',
-                'icon' => 'truck',
+                'heading' => 'Catalog & Supply',
                 'items' => [
-                    ['label' => 'Manage Suppliers', 'href' => 'supplier-view.php', 'matches' => ['supplier-view.php', 'supplier-update.php']],
-                    ['label' => 'Add New Supplier', 'href' => 'supplier-add.php', 'matches' => ['supplier-add.php']],
+                    [
+                        'label' => 'Medicines',
+                        'href' => 'inventory-view.php',
+                        'icon' => 'pill',
+                        'matches' => ['inventory-view.php', 'inventory-add.php', 'inventory-update.php'],
+                    ],
+                    [
+                        'label' => 'Stock Purchases',
+                        'href' => 'purchase-view.php',
+                        'icon' => 'package',
+                        'matches' => ['purchase-view.php', 'purchase-add.php', 'purchase-update.php'],
+                    ],
+                    [
+                        'label' => 'Suppliers',
+                        'href' => 'supplier-view.php',
+                        'icon' => 'truck',
+                        'matches' => ['supplier-view.php', 'supplier-add.php', 'supplier-update.php'],
+                    ],
                 ],
             ],
             [
-                'type' => 'group',
-                'id' => 'nav-purchases',
-                'label' => 'Stock Purchases',
-                'icon' => 'package',
+                'heading' => 'Sales & People',
                 'items' => [
-                    ['label' => 'Manage Purchases', 'href' => 'purchase-view.php', 'matches' => ['purchase-view.php', 'purchase-update.php']],
-                    ['label' => 'Add New Purchase', 'href' => 'purchase-add.php', 'matches' => ['purchase-add.php']],
+                    [
+                        'label' => 'Sales Invoices',
+                        'href' => 'sales-view.php',
+                        'icon' => 'receipt',
+                        'matches' => ['sales-view.php'],
+                    ],
+                    [
+                        'label' => 'Sold Items',
+                        'href' => 'salesitems-view.php',
+                        'icon' => 'history',
+                        'matches' => ['salesitems-view.php'],
+                    ],
+                    [
+                        'label' => 'Customers',
+                        'href' => 'customer-view.php',
+                        'icon' => 'user-check',
+                        'matches' => ['customer-view.php', 'customer-add.php', 'customer-update.php'],
+                    ],
+                    [
+                        'label' => 'Employees',
+                        'href' => 'employee-view.php',
+                        'icon' => 'users',
+                        'matches' => ['employee-view.php', 'employee-add.php', 'employee-update.php'],
+                    ],
                 ],
             ],
             [
-                'type' => 'group',
-                'id' => 'nav-employees',
-                'label' => 'Employees',
-                'icon' => 'users',
+                'heading' => 'Analytics & Alerts',
                 'items' => [
-                    ['label' => 'Manage Employees', 'href' => 'employee-view.php', 'matches' => ['employee-view.php', 'employee-update.php']],
-                    ['label' => 'Add New Employee', 'href' => 'employee-add.php', 'matches' => ['employee-add.php']],
-                ],
-            ],
-            [
-                'type' => 'group',
-                'id' => 'nav-customers',
-                'label' => 'Customers',
-                'icon' => 'user-check',
-                'items' => [
-                    ['label' => 'Manage Customers', 'href' => 'customer-view.php', 'matches' => ['customer-view.php', 'customer-update.php']],
-                    ['label' => 'Add New Customer', 'href' => 'customer-add.php', 'matches' => ['customer-add.php']],
-                ],
-            ],
-            [
-                'type' => 'group',
-                'id' => 'nav-sales',
-                'label' => 'Sales & POS',
-                'icon' => 'cart',
-                'items' => [
-                    ['label' => 'Point of Sale (New Sale)', 'href' => 'pos1.php', 'matches' => ['pos1.php', 'pos2.php']],
-                    ['label' => 'Sales Invoices', 'href' => 'sales-view.php', 'matches' => ['sales-view.php']],
-                    ['label' => 'Sold Items History', 'href' => 'salesitems-view.php', 'matches' => ['salesitems-view.php']],
-                ],
-            ],
-            [
-                'type' => 'group',
-                'id' => 'nav-reports',
-                'label' => 'Reports',
-                'icon' => 'chart',
-                'items' => [
-                    ['label' => 'Low Stock Alerts', 'href' => 'stockreport.php', 'matches' => ['stockreport.php']],
-                    ['label' => 'Expiring Soon', 'href' => 'expiryreport.php', 'matches' => ['expiryreport.php']],
-                    ['label' => 'Transactions Report', 'href' => 'salesreport.php', 'matches' => ['salesreport.php']],
+                    [
+                        'label' => 'Low Stock Alerts',
+                        'href' => 'stockreport.php',
+                        'icon' => 'alert',
+                        'matches' => ['stockreport.php'],
+                    ],
+                    [
+                        'label' => 'Expiring Soon',
+                        'href' => 'expiryreport.php',
+                        'icon' => 'clock',
+                        'matches' => ['expiryreport.php'],
+                    ],
+                    [
+                        'label' => 'Profit & Cashflow',
+                        'href' => 'salesreport.php',
+                        'icon' => 'chart',
+                        'matches' => ['salesreport.php'],
+                    ],
                 ],
             ],
         ];
@@ -94,34 +107,43 @@ function nav_groups_for_role(string $role): array
 
     return [
         [
-            'type' => 'link',
-            'label' => 'Dashboard',
-            'href' => 'pharmmainpage.php',
-            'icon' => 'dashboard',
-            'matches' => ['pharmmainpage.php'],
-        ],
-        [
-            'type' => 'link',
-            'label' => 'View Inventory',
-            'href' => 'pharm-inventory.php',
-            'icon' => 'pill',
-            'matches' => ['pharm-inventory.php'],
-        ],
-        [
-            'type' => 'link',
-            'label' => 'Point of Sale',
-            'href' => 'pharm-pos1.php',
-            'icon' => 'cart',
-            'matches' => ['pharm-pos1.php', 'pharm-pos2.php'],
-        ],
-        [
-            'type' => 'group',
-            'id' => 'nav-pharm-customers',
-            'label' => 'Customers',
-            'icon' => 'user-check',
+            'heading' => 'Counter Workspace',
             'items' => [
-                ['label' => 'View Customers', 'href' => 'pharm-customer-view.php', 'matches' => ['pharm-customer-view.php']],
-                ['label' => 'Add New Customer', 'href' => 'pharm-customer.php', 'matches' => ['pharm-customer.php']],
+                [
+                    'label' => 'Dashboard',
+                    'href' => 'pharmmainpage.php',
+                    'icon' => 'dashboard',
+                    'matches' => ['pharmmainpage.php'],
+                ],
+                [
+                    'label' => 'Point of Sale',
+                    'href' => 'pharm-pos1.php',
+                    'icon' => 'cart',
+                    'matches' => ['pharm-pos1.php', 'pharm-pos2.php'],
+                ],
+                [
+                    'label' => 'Inventory Lookup',
+                    'href' => 'pharm-inventory.php',
+                    'icon' => 'pill',
+                    'matches' => ['pharm-inventory.php'],
+                ],
+            ],
+        ],
+        [
+            'heading' => 'Records',
+            'items' => [
+                [
+                    'label' => 'Customers',
+                    'href' => 'pharm-customer-view.php',
+                    'icon' => 'user-check',
+                    'matches' => ['pharm-customer-view.php', 'pharm-customer.php'],
+                ],
+                [
+                    'label' => 'My Sales History',
+                    'href' => 'pharm-sales.php',
+                    'icon' => 'receipt',
+                    'matches' => ['pharm-sales.php'],
+                ],
             ],
         ],
     ];
@@ -130,7 +152,7 @@ function nav_groups_for_role(string $role): array
 function render_page_start(string $title, string $role, string $userLabel, string $subtitle = '', string $headerActions = ''): void
 {
     $activePage = basename($_SERVER['PHP_SELF']);
-    $navGroups = nav_groups_for_role($role);
+    $navSections = nav_sections_for_role($role);
     $logoutHref = $role === 'admin' ? 'logout.php' : 'logout1.php';
     $homeHref = $role === 'admin' ? 'adminmainpage.php' : 'pharmmainpage.php';
     $roleBadge = $role === 'admin' ? 'Administrator' : 'Pharmacist';
@@ -141,13 +163,15 @@ function render_page_start(string $title, string $role, string $userLabel, strin
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
   <title><?= e($title) ?> | Pharmacia DBMS</title>
   <script>
     (function () {
       try {
         var saved = localStorage.getItem('pharmacia-theme');
-        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-        if (saved === 'dark' || (!saved && prefersDark)) {
+        if (saved === 'dark' || saved === 'light') {
+          document.documentElement.setAttribute('data-theme', saved);
+        } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
           document.documentElement.setAttribute('data-theme', 'dark');
         }
       } catch (e) {}
@@ -174,56 +198,25 @@ function render_page_start(string $title, string $role, string $userLabel, strin
       </div>
 
       <nav class="sidebar-nav" aria-label="Primary">
-        <ul class="nav-list" role="list">
-          <?php foreach ($navGroups as $entry): ?>
-            <?php if ($entry['type'] === 'link'):
-              $isCurrent = in_array($activePage, $entry['matches'], true);
-            ?>
-              <li>
-                <a class="nav-link<?= $isCurrent ? ' is-active' : '' ?>"
-                   href="<?= e($entry['href']) ?>"
-                   <?= $isCurrent ? 'aria-current="page"' : '' ?>>
-                  <?= icon($entry['icon'], 18) ?>
-                  <span><?= e($entry['label']) ?></span>
-                </a>
-              </li>
-            <?php else:
-              $groupActive = false;
-              foreach ($entry['items'] as $sub) {
-                  if (in_array($activePage, $sub['matches'], true)) {
-                      $groupActive = true;
-                      break;
-                  }
-              }
-            ?>
-              <li class="nav-group">
-                <button type="button"
-                        class="nav-group-btn<?= $groupActive ? ' is-open' : '' ?>"
-                        aria-expanded="<?= $groupActive ? 'true' : 'false' ?>"
-                        aria-controls="<?= e($entry['id']) ?>">
-                  <span class="nav-group-label">
+        <?php foreach ($navSections as $section): ?>
+          <div class="nav-section">
+            <div class="nav-section-title"><?= e($section['heading']) ?></div>
+            <ul class="nav-list" role="list">
+              <?php foreach ($section['items'] as $entry):
+                $isCurrent = in_array($activePage, $entry['matches'], true);
+              ?>
+                <li>
+                  <a class="nav-link<?= $isCurrent ? ' is-active' : '' ?>"
+                     href="<?= e($entry['href']) ?>"
+                     <?= $isCurrent ? 'aria-current="page"' : '' ?>>
                     <?= icon($entry['icon'], 18) ?>
                     <span><?= e($entry['label']) ?></span>
-                  </span>
-                  <span class="nav-chevron"><?= icon('chevron', 16) ?></span>
-                </button>
-                <ul id="<?= e($entry['id']) ?>" class="nav-sublist" role="list"<?= $groupActive ? '' : ' hidden' ?>>
-                  <?php foreach ($entry['items'] as $sub):
-                    $subActive = in_array($activePage, $sub['matches'], true);
-                  ?>
-                    <li>
-                      <a class="nav-sublink<?= $subActive ? ' is-active' : '' ?>"
-                         href="<?= e($sub['href']) ?>"
-                         <?= $subActive ? 'aria-current="page"' : '' ?>>
-                        <span><?= e($sub['label']) ?></span>
-                      </a>
-                    </li>
-                  <?php endforeach; ?>
-                </ul>
-              </li>
-            <?php endif; ?>
-          <?php endforeach; ?>
-        </ul>
+                  </a>
+                </li>
+              <?php endforeach; ?>
+            </ul>
+          </div>
+        <?php endforeach; ?>
       </nav>
 
       <div class="sidebar-footer">
