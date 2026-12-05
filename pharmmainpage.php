@@ -79,23 +79,23 @@ render_page_start('Pharmacist Dashboard', 'pharmacist', $ename, 'Dispensing coun
     <span class="action-tile-icon"><?= icon('cart', 22) ?></span>
     <span class="action-tile-body">
       <strong>Start New Sale</strong>
-      <span>Dispense medicines &amp; print bill</span>
+      <span>Scan barcode &amp; FEFO bill</span>
     </span>
   </a>
 
-  <a href="pharm-inventory.php" class="action-tile">
-    <span class="action-tile-icon"><?= icon('search', 22) ?></span>
+  <a href="prescriptions.php" class="action-tile">
+    <span class="action-tile-icon"><?= icon('file-text', 22) ?></span>
     <span class="action-tile-body">
-      <strong>Search Inventory</strong>
-      <span>Check rack location &amp; pricing</span>
+      <strong>Prescriptions</strong>
+      <span>Verify &amp; dispense Rx</span>
     </span>
   </a>
 
-  <a href="pharm-customer.php" class="action-tile">
-    <span class="action-tile-icon"><?= icon('plus', 22) ?></span>
+  <a href="drug-interactions.php" class="action-tile">
+    <span class="action-tile-icon"><?= icon('shield-alert', 22) ?></span>
     <span class="action-tile-body">
-      <strong>Add Customer</strong>
-      <span>Register a walk-in patient</span>
+      <strong>Interaction Checker</strong>
+      <span>Screen drug combinations</span>
     </span>
   </a>
 
@@ -103,7 +103,7 @@ render_page_start('Pharmacist Dashboard', 'pharmacist', $ename, 'Dispensing coun
     <span class="action-tile-icon"><?= icon('history', 22) ?></span>
     <span class="action-tile-body">
       <strong>My Sales History</strong>
-      <span>Review &amp; reprint past receipts</span>
+      <span>Review &amp; reprint receipts</span>
     </span>
   </a>
 </section>
