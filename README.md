@@ -157,6 +157,5 @@ Sample seeded barcodes for testing POS / Inventory scanning: `8901010001015` (Pa
 
 ## Authors & License
 
-- **Adarsha A P**
 - **Adithya M**  
 VCET, CSE — Licensed under the [MIT License](LICENSE).
