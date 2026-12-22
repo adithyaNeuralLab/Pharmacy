@@ -2,8 +2,11 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_pharmacist();
+ensure_pharmacy_upgrade_schema($conn);
+get_pharmacy_settings($conn);
 $ename = get_pharmacist_name($conn);
 
 $searchTerm = trim($_POST['valuetosearch'] ?? $_GET['q'] ?? '');
@@ -24,7 +27,7 @@ if ($searchTerm !== '') {
     while ($conn->more_results() && $conn->next_result()) {
     }
 } else {
-    $res = $conn->query('SELECT med_id AS medid, med_name AS medname, med_qty AS medqty, category AS medcategory, med_price AS medprice, location_rack AS medlocation FROM meds ORDER BY med_name ASC');
+    $res = $conn->query('SELECT med_id AS medid, med_name AS medname, med_qty AS medqty, category AS medcategory, med_price AS medprice, mrp AS medmrp, hsn_code AS medhsn, gst_percent AS medgst, location_rack AS medlocation FROM meds ORDER BY med_name ASC');
     if ($res) {
         while ($r = $res->fetch_assoc()) {
             $rows[] = $r;
@@ -74,24 +77,30 @@ render_page_start('Inventory Lookup', 'pharmacist', $ename, 'Search medicines by
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="pharm-inv-table" command="--sort" aria-description="Sortable"><span>Medicine Name</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="pharm-inv-table" command="--sort" aria-description="Sortable"><span>Available</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="pharm-inv-table" command="--sort" aria-description="Sortable"><span>Category</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
-          <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="pharm-inv-table" command="--sort" aria-description="Sortable"><span>Price</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
+          <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="pharm-inv-table" command="--sort" aria-description="Sortable"><span>HSN / GST</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
+          <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="pharm-inv-table" command="--sort" aria-description="Sortable"><span>Price / MRP</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="pharm-inv-table" command="--sort" aria-description="Sortable"><span>Rack Location</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
         </tr>
       </thead>
       <tbody>
         <?php if (empty($rows)): ?>
-          <tr data-empty-row><td colspan="6" class="empty-state">No medicines matched your search.</td></tr>
+          <tr data-empty-row><td colspan="7" class="empty-state">No medicines matched your search.</td></tr>
         <?php else: ?>
           <?php foreach ($rows as $row):
             $qty = (int)$row['medqty'];
             $badgeClass = $qty <= 0 ? 'badge-danger' : ($qty < 50 ? 'badge-warning' : 'badge-success');
             $rowStatus = $qty <= 0 ? 'out' : ($qty < 50 ? 'low' : 'healthy');
+            $gstVal = (float)($row['medgst'] ?? 12);
           ?>
             <tr data-status="<?= $rowStatus ?>">
               <td class="num" data-value="<?= (int)$row['medid'] ?>">#<?= (int)$row['medid'] ?></td>
               <td><strong><?= e($row['medname']) ?></strong></td>
               <td class="num" data-value="<?= $qty ?>"><span class="badge <?= $badgeClass ?>"><?= $qty ?> units</span></td>
               <td><span class="badge badge-neutral"><?= e($row['medcategory']) ?></span></td>
+              <td>
+                <code><?= e(!empty($row['medhsn']) ? $row['medhsn'] : '—') ?></code>
+                <div class="field-hint">GST <?= e(rtrim(rtrim(number_format($gstVal, 2), '0'), '.')) ?>%</div>
+              </td>
               <td class="num" data-value="<?= (float)$row['medprice'] ?>"><?= e(format_currency($row['medprice'])) ?></td>
               <td><strong><?= e($row['medlocation']) ?></strong></td>
             </tr>

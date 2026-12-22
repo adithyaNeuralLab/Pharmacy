@@ -216,9 +216,38 @@ function next_id(mysqli $conn, string $table, string $column, int $defaultStart 
     return $defaultStart;
 }
 
-function format_currency($amount): string
+function set_currency_symbol(string $symbol): void
 {
-    return '₹' . number_format((float)$amount, 2);
+    $clean = trim($symbol);
+    $GLOBALS['PHARMACIA_CURRENCY_SYMBOL'] = $clean !== '' ? $clean : '₹';
+}
+
+function get_currency_symbol(): string
+{
+    $sym = $GLOBALS['PHARMACIA_CURRENCY_SYMBOL'] ?? '₹';
+    return is_string($sym) && $sym !== '' ? $sym : '₹';
+}
+
+function format_currency($amount, ?string $symbol = null): string
+{
+    $val = (float)$amount;
+    $sym = ($symbol !== null && $symbol !== '') ? $symbol : get_currency_symbol();
+    if ($val < 0) {
+        return '-' . $sym . number_format(abs($val), 2);
+    }
+    return $sym . number_format($val, 2);
+}
+
+/**
+ * Sanitize a single CSV cell against spreadsheet formula injection (=, +, -, @, TAB, CR).
+ */
+function csv_safe_cell($value): string
+{
+    $s = (string)($value ?? '');
+    if ($s !== '' && preg_match('/^[=+\-@\t\r]/', $s) && !preg_match('/^-\d+(\.\d+)?$/', $s)) {
+        $s = "'" . $s;
+    }
+    return $s;
 }
 
 function redirect_with_flash(string $location, string $type, string $message): void

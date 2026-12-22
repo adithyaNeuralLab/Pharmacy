@@ -5,7 +5,9 @@ require_once __DIR__ . '/includes/layout.php';
 require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_admin();
-ensure_sales_status_column($conn);
+ensure_pharmacy_upgrade_schema($conn);
+$settings = get_pharmacy_settings($conn);
+$currencySymbol = (string)($settings['currency_symbol'] ?? '₹');
 
 $error = '';
 $successMsg = '';
@@ -108,7 +110,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
                     throw new RuntimeException('Order #' . $sid . ' is finalized and locked. Start a new sale or use Returns & Refunds.');
                 }
 
-                $stmtMed = $conn->prepare('SELECT med_id, med_name, med_qty, med_price FROM meds WHERE med_id = ? LIMIT 1 FOR UPDATE');
+                $stmtMed = $conn->prepare('SELECT med_id, med_name, med_qty, med_price, mrp, hsn_code, gst_percent FROM meds WHERE med_id = ? LIMIT 1 FOR UPDATE');
                 $stmtMed->bind_param('i', $mid);
                 $stmtMed->execute();
                 $medData = $stmtMed->get_result()->fetch_assoc();
@@ -128,7 +130,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
                 $stmtEx->close();
 
                 $newQty = $qty + (int)($existing['sale_qty'] ?? 0);
-                $newTot = round((float)$medData['med_price'] * $newQty, 2);
+                $unitPrice = round((float)$medData['med_price'], 2);
+                $mrpVal = (float)($medData['mrp'] ?? 0) > 0 ? round((float)$medData['mrp'], 2) : $unitPrice;
+                $hsnVal = (string)($medData['hsn_code'] ?? '');
+                $gstRate = round((float)($medData['gst_percent'] ?? 0), 2);
+                $newTot = round($unitPrice * $newQty, 2);
+                $gstBreak = calculate_line_gst_inclusive($newTot, $gstRate);
 
                 if ($existing) {
                     $stmtDel = $conn->prepare('DELETE FROM sales_items WHERE sale_id = ? AND med_id = ?');
@@ -138,8 +145,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
                     fefo_restore_stock($conn, $mid, (int)$existing['sale_qty'], $existing['batch_no']);
                 }
                 $allocatedBatch = fefo_allocate_stock($conn, $mid, $newQty);
-                $stmtItem = $conn->prepare('INSERT INTO sales_items (sale_id, med_id, sale_qty, tot_price, batch_no) VALUES (?, ?, ?, ?, ?)');
-                $stmtItem->bind_param('iiids', $sid, $mid, $newQty, $newTot, $allocatedBatch);
+                $stmtItem = $conn->prepare(
+                    'INSERT INTO sales_items (sale_id, med_id, sale_qty, hsn_code, mrp, unit_price, gst_percent, taxable_amt, cgst_amt, sgst_amt, tot_price, batch_no)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                );
+                $stmtItem->bind_param(
+                    'iiisddddddds',
+                    $sid,
+                    $mid,
+                    $newQty,
+                    $hsnVal,
+                    $mrpVal,
+                    $unitPrice,
+                    $gstRate,
+                    $gstBreak['taxable'],
+                    $gstBreak['cgst'],
+                    $gstBreak['sgst'],
+                    $newTot,
+                    $allocatedBatch
+                );
                 $stmtItem->execute();
                 $stmtItem->close();
                 $conn->commit();
@@ -181,7 +205,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['step_qty']) && $sid >
                 $existing = $stmtEx->get_result()->fetch_assoc();
                 $stmtEx->close();
 
-                $stmtMed = $conn->prepare('SELECT med_name, med_qty, med_price FROM meds WHERE med_id = ? LIMIT 1 FOR UPDATE');
+                $stmtMed = $conn->prepare('SELECT med_name, med_qty, med_price, mrp, hsn_code, gst_percent FROM meds WHERE med_id = ? LIMIT 1 FOR UPDATE');
                 $stmtMed->bind_param('i', $mid);
                 $stmtMed->execute();
                 $medData = $stmtMed->get_result()->fetch_assoc();
@@ -204,10 +228,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['step_qty']) && $sid >
                 fefo_restore_stock($conn, $mid, $currentQty, $existing['batch_no']);
 
                 if ($newQty > 0) {
-                    $newTot = round((float)$medData['med_price'] * $newQty, 2);
+                    $unitPrice = round((float)$medData['med_price'], 2);
+                    $mrpVal = (float)($medData['mrp'] ?? 0) > 0 ? round((float)$medData['mrp'], 2) : $unitPrice;
+                    $hsnVal = (string)($medData['hsn_code'] ?? '');
+                    $gstRate = round((float)($medData['gst_percent'] ?? 0), 2);
+                    $newTot = round($unitPrice * $newQty, 2);
+                    $gstBreak = calculate_line_gst_inclusive($newTot, $gstRate);
                     $allocatedBatch = fefo_allocate_stock($conn, $mid, $newQty);
-                    $stmtIns = $conn->prepare('INSERT INTO sales_items (sale_id, med_id, sale_qty, tot_price, batch_no) VALUES (?, ?, ?, ?, ?)');
-                    $stmtIns->bind_param('iiids', $sid, $mid, $newQty, $newTot, $allocatedBatch);
+                    $stmtIns = $conn->prepare(
+                        'INSERT INTO sales_items (sale_id, med_id, sale_qty, hsn_code, mrp, unit_price, gst_percent, taxable_amt, cgst_amt, sgst_amt, tot_price, batch_no)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                    );
+                    $stmtIns->bind_param(
+                        'iiisddddddds',
+                        $sid,
+                        $mid,
+                        $newQty,
+                        $hsnVal,
+                        $mrpVal,
+                        $unitPrice,
+                        $gstRate,
+                        $gstBreak['taxable'],
+                        $gstBreak['cgst'],
+                        $gstBreak['sgst'],
+                        $newTot,
+                        $allocatedBatch
+                    );
                     $stmtIns->execute();
                     $stmtIns->close();
                 }
@@ -241,7 +287,7 @@ if ($rRes = $conn->query("SELECT rx_id, c_id, doctor_name, rx_date FROM prescrip
 }
 
 $meds = [];
-if ($mRes = $conn->query('SELECT med_id, med_name, med_qty, category, med_price, location_rack, barcode, composition, contraindications, requires_rx FROM meds ORDER BY med_name ASC')) {
+if ($mRes = $conn->query('SELECT med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, composition, contraindications, requires_rx FROM meds ORDER BY med_name ASC')) {
     while ($m = $mRes->fetch_assoc()) {
         $meds[] = $m;
     }
@@ -279,10 +325,16 @@ if ($sid > 0) {
     if ($activeSale) {
         $_SESSION['active_admin_sale_id'] = $sid;
         $stmtItems = $conn->prepare(
-            'SELECT si.med_id, m.med_name, m.med_price, m.med_qty AS stock_left, m.requires_rx, si.sale_qty, si.tot_price, si.batch_no
+            "SELECT si.med_id, m.med_name, m.med_price,
+                    COALESCE(NULLIF(si.unit_price, 0), m.med_price) AS unit_price,
+                    COALESCE(NULLIF(si.mrp, 0), NULLIF(m.mrp, 0), m.med_price) AS mrp,
+                    COALESCE(NULLIF(si.hsn_code, ''), m.hsn_code, '') AS hsn_code,
+                    CASE WHEN si.gst_percent > 0 OR si.taxable_amt > 0 THEN si.gst_percent ELSE COALESCE(m.gst_percent, 0) END AS gst_percent,
+                    si.taxable_amt, si.cgst_amt, si.sgst_amt,
+                    m.med_qty AS stock_left, m.requires_rx, si.sale_qty, si.tot_price, si.batch_no
              FROM sales_items si
              LEFT JOIN meds m ON m.med_id = si.med_id
-             WHERE si.sale_id = ?'
+             WHERE si.sale_id = ?"
         );
         $stmtItems->bind_param('i', $sid);
         $stmtItems->execute();
@@ -405,6 +457,9 @@ render_page_start('Point of Sale', 'admin', (string)$_SESSION['user'], 'Barcode 
                       data-loc="<?= e($m['location_rack']) ?>"
                       data-qty="<?= $avail ?>"
                       data-price="<?= e($m['med_price']) ?>"
+                      data-mrp="<?= e((float)($m['mrp'] ?? 0) > 0 ? $m['mrp'] : $m['med_price']) ?>"
+                      data-hsn="<?= e($m['hsn_code'] ?? '') ?>"
+                      data-gst="<?= e($m['gst_percent'] ?? '12') ?>"
                       data-barcode="<?= e($m['barcode'] ?? '') ?>"
                       data-batch="<?= e($batchLabel) ?>"
                       data-comp="<?= e($m['composition'] ?? '') ?>"
@@ -412,7 +467,7 @@ render_page_start('Point of Sale', 'admin', (string)$_SESSION['user'], 'Barcode 
                       data-rx="<?= (int)$m['requires_rx'] ?>"
                       <?= $avail <= 0 ? 'disabled' : '' ?>
                       <?= ($selectedMed && (int)$selectedMed['med_id'] === (int)$m['med_id']) ? ' selected' : '' ?>>
-                <?= e($m['med_name']) ?> &mdash; <?= $avail <= 0 ? 'Out of stock' : ($avail . ' avail • ' . format_currency($m['med_price'])) ?>
+                <?= e($m['med_name']) ?> &mdash; <?= $avail <= 0 ? 'Out of stock' : ($avail . ' avail • ' . format_currency($m['med_price']) . ' (GST ' . rtrim(rtrim(number_format((float)($m['gst_percent'] ?? 12), 2), '0'), '.') . '%)') ?>
               </option>
             <?php endforeach; ?>
           </select>
@@ -433,8 +488,8 @@ render_page_start('Point of Sale', 'admin', (string)$_SESSION['user'], 'Barcode 
               <strong id="preview-qty"><?= e($selectedMed['med_qty'] ?? '0') ?></strong>
             </div>
             <div class="med-preview-stat">
-              <small>Unit Price</small>
-              <strong id="preview-price"><?= $selectedMed ? e(format_currency($selectedMed['med_price'])) : '₹0.00' ?></strong>
+              <small>MRP / GST</small>
+              <strong id="preview-price"><?= $selectedMed ? e(format_currency($selectedMed['med_price'])) : e($currencySymbol . '0.00') ?></strong>
             </div>
           </div>
           <div id="preview-clinical" class="field-hint" style="margin-block-start: 0.6rem;"></div>
@@ -446,8 +501,9 @@ render_page_start('Point of Sale', 'admin', (string)$_SESSION['user'], 'Barcode 
             <input type="number" id="mcqty" name="mcqty" min="1" value="1" required>
           </div>
           <div class="line-total-preview" id="line-total-preview" aria-live="polite">
-            <span>Line Total:</span>
-            <strong id="line-total-value">₹0.00</strong>
+            <span>Line Total (Tax-Incl.):</span>
+            <strong id="line-total-value"><?= e($currencySymbol) ?>0.00</strong>
+            <small id="line-gst-breakdown" class="field-hint"></small>
           </div>
         </div>
 
@@ -530,32 +586,35 @@ render_page_start('Point of Sale', 'admin', (string)$_SESSION['user'], 'Barcode 
       <?php endif; ?>
 
       <div class="table-wrapper" tabindex="0" role="region" aria-label="Current order items">
-        <table class="data-table" style="min-inline-size: 480px;">
+        <table class="data-table" style="min-inline-size: 560px;">
           <thead>
             <tr>
-              <th scope="col">Medicine &amp; FEFO Batch</th>
+              <th scope="col">Medicine, Batch &amp; HSN</th>
               <th scope="col">Qty</th>
-              <th scope="col">Unit Price</th>
+              <th scope="col">Taxable</th>
+              <th scope="col">GST (C+S)</th>
               <th scope="col">Total</th>
               <th scope="col">Action</th>
             </tr>
           </thead>
           <tbody>
             <?php if (empty($orderItems)): ?>
-              <tr><td colspan="5" class="empty-state">No medicines added to this order yet.</td></tr>
+              <tr><td colspan="6" class="empty-state">No medicines added to this order yet.</td></tr>
             <?php else: ?>
               <?php
-              $runningTotal = 0.0;
-              foreach ($orderItems as $item):
-                $runningTotal += (float)$item['tot_price'];
+              $summaryCalc = calculate_invoice_totals($orderItems);
+              foreach ($summaryCalc['lines'] as $item):
+                $gstLabel = rtrim(rtrim(number_format((float)$item['gst_percent'], 2), '0'), '.');
               ?>
                 <tr>
                   <td>
                     <strong><?= e($item['med_name'] ?: ('Med #' . $item['med_id'])) ?></strong>
                     <?php if ((int)$item['requires_rx'] === 1): ?><span class="badge badge-info">Rx</span><?php endif; ?>
-                    <?php if (!empty($item['batch_no'])): ?>
-                      <div class="field-hint">Batch: <code><?= e($item['batch_no']) ?></code></div>
-                    <?php endif; ?>
+                    <div class="field-hint">
+                      <?php if (!empty($item['batch_no'])): ?>Batch: <code><?= e($item['batch_no']) ?></code><?php endif; ?>
+                      <?php if (!empty($item['hsn_code'])): ?> &bull; HSN: <code><?= e($item['hsn_code']) ?></code><?php endif; ?>
+                      &bull; Rate: <?= e(format_currency($item['unit_price'])) ?>
+                    </div>
                   </td>
                   <td class="num">
                     <?php if (($activeSale['status'] ?? 'Finalized') !== 'Finalized'): ?>
@@ -580,7 +639,11 @@ render_page_start('Point of Sale', 'admin', (string)$_SESSION['user'], 'Barcode 
                       <?= (int)$item['sale_qty'] ?>
                     <?php endif; ?>
                   </td>
-                  <td class="num"><?= e(format_currency($item['med_price'])) ?></td>
+                  <td class="num"><?= e(format_currency($item['taxable_amt'])) ?></td>
+                  <td class="num">
+                    <div><?= e(format_currency($item['cgst_amt'] + $item['sgst_amt'])) ?></div>
+                    <div class="field-hint"><?= e($gstLabel) ?>% (<?= e(format_currency($item['cgst_amt'])) ?> + <?= e(format_currency($item['sgst_amt'])) ?>)</div>
+                  </td>
                   <td class="num"><strong><?= e(format_currency($item['tot_price'])) ?></strong></td>
                   <td>
                     <?php if (($activeSale['status'] ?? 'Finalized') !== 'Finalized'): ?>
@@ -605,11 +668,18 @@ render_page_start('Point of Sale', 'admin', (string)$_SESSION['user'], 'Barcode 
       <?php if (!empty($orderItems)): ?>
         <div class="invoice-total-bar">
           <div>
-            <strong>Order Subtotal</strong>
-            <div class="field-hint"><?= count($orderItems) ?> line item<?= count($orderItems) === 1 ? '' : 's' ?></div>
+            <strong>Estimated Payable (Rounded)</strong>
+            <div class="field-hint">
+              Taxable: <?= e(format_currency($summaryCalc['taxable_amt'])) ?>
+              &bull; CGST: <?= e(format_currency($summaryCalc['cgst_amt'])) ?>
+              &bull; SGST: <?= e(format_currency($summaryCalc['sgst_amt'])) ?>
+              <?php if (abs($summaryCalc['round_off']) >= 0.005): ?>
+                &bull; Round-Off: <?= ($summaryCalc['round_off'] >= 0 ? '+' : '') . e(format_currency($summaryCalc['round_off'])) ?>
+              <?php endif; ?>
+            </div>
           </div>
           <div style="display: flex; align-items: center; gap: 1rem; flex-wrap: wrap;">
-            <div class="invoice-total-amount"><?= e(format_currency($runningTotal)) ?></div>
+            <div class="invoice-total-amount"><?= e(format_currency($summaryCalc['grand_total'])) ?></div>
             <a href="pos2.php?sid=<?= (int)$activeSale['sale_id'] ?>" class="btn btn-primary">
               <?= icon('check', 16) ?><span>Proceed to Checkout</span>
             </a>
@@ -627,21 +697,36 @@ render_page_start('Point of Sale', 'admin', (string)$_SESSION['user'], 'Barcode 
     const preview = document.getElementById('med-preview');
     const qtyInput = document.getElementById('mcqty');
     const lineTotalEl = document.getElementById('line-total-value');
+    const lineGstEl = document.getElementById('line-gst-breakdown');
+    const sym = <?= json_encode($currencySymbol, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
     if (!sel) return;
+
+    const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
     const allOptions = [...sel.options].slice(1).map((opt) => ({
       opt,
       barcode: (opt.dataset.barcode || '').toLowerCase(),
       id: (opt.dataset.id || '').toLowerCase(),
-      searchText: `${opt.dataset.name || ''} ${opt.dataset.cat || ''} ${opt.dataset.loc || ''} ${opt.dataset.id || ''} ${opt.dataset.barcode || ''} ${opt.dataset.comp || ''}`.toLowerCase()
+      searchText: `${opt.dataset.name || ''} ${opt.dataset.cat || ''} ${opt.dataset.loc || ''} ${opt.dataset.id || ''} ${opt.dataset.barcode || ''} ${opt.dataset.hsn || ''} ${opt.dataset.comp || ''}`.toLowerCase()
     }));
 
     const updateLineTotal = () => {
       const opt = sel.options[sel.selectedIndex];
       const price = opt && opt.value ? parseFloat(opt.dataset.price || '0') : 0;
+      const gstRate = opt && opt.value ? parseFloat(opt.dataset.gst || '0') : 0;
       const qty = Math.max(0, parseInt(qtyInput?.value || '0', 10) || 0);
+      const gross = round2(price * qty);
+      const taxable = gstRate > 0 ? round2(gross / (1 + gstRate / 100)) : gross;
+      const gstAmt = round2(gross - taxable);
+      const cgst = round2(gstAmt / 2);
+      const sgst = round2(gstAmt - cgst);
       if (lineTotalEl) {
-        lineTotalEl.textContent = '₹' + (price * qty).toFixed(2);
+        lineTotalEl.textContent = sym + gross.toFixed(2);
+      }
+      if (lineGstEl) {
+        lineGstEl.textContent = gross > 0
+          ? `Taxable ${sym}${taxable.toFixed(2)} + CGST ${sym}${cgst.toFixed(2)} + SGST ${sym}${sgst.toFixed(2)} (${gstRate}%)`
+          : '';
       }
     };
 
@@ -659,11 +744,14 @@ render_page_start('Point of Sale', 'admin', (string)$_SESSION['user'], 'Barcode 
       document.getElementById('preview-loc').textContent = `${opt.dataset.loc || '—'} • ${opt.dataset.cat || ''}`;
       document.getElementById('preview-batch').textContent = opt.dataset.batch || 'General Stock';
       document.getElementById('preview-qty').textContent = `${opt.dataset.qty || '0'} units`;
-      document.getElementById('preview-price').textContent = '₹' + (parseFloat(opt.dataset.price || '0')).toFixed(2);
+      const gstTxt = parseFloat(opt.dataset.gst || '0');
+      const mrpTxt = parseFloat(opt.dataset.mrp || opt.dataset.price || '0');
+      document.getElementById('preview-price').textContent = `${sym}${mrpTxt.toFixed(2)} • ${gstTxt}% GST`;
 
       const clinEl = document.getElementById('preview-clinical');
       if (clinEl) {
         const parts = [];
+        if (opt.dataset.hsn) parts.push('HSN: ' + opt.dataset.hsn);
         if (opt.dataset.rx === '1') parts.push('Rx Required');
         if (opt.dataset.comp) parts.push('Comp: ' + opt.dataset.comp);
         if (opt.dataset.contra) parts.push('Warn: ' + opt.dataset.contra);

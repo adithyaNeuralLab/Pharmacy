@@ -1,12 +1,104 @@
 <?php
 /**
  * Shared Pharmacy Domain Helpers:
+ * - Idempotent schema upgrades (settings, meds HSN/GST/MRP, sales GST & round-off, sales_payments)
+ * - Pharmacy settings loader & saver
+ * - GST calculations (tax-inclusive MRP, CGST/SGST split, bill discounts, round-off, amount in words)
+ * - Split payment validation & persistence
  * - FEFO (First Expiry, First Out) batch allocation & restoration
  * - Drug interaction & contraindication lookups
  * - Loyalty tier calculation
- * - Safe prescription file upload helper (with MIME & magic-byte validation)
- * - Schema compatibility guard for sales.status
+ * - Safe prescription & pharmacy logo upload helpers (with MIME & magic-byte validation)
  */
+
+/**
+ * Default pharmacy configuration values used on first boot or missing keys.
+ */
+function default_pharmacy_settings(): array
+{
+    return [
+        'pharmacy_name' => 'Pharmacia Pharmacy & Drug Store',
+        'pharmacy_address' => 'Main Pharmacy Block, Puttur, Karnataka - 574201',
+        'pharmacy_phone' => '+91 98765 00001',
+        'gstin' => '29AABCP1234F1Z5',
+        'dl_no_20' => 'KA-DK-20-104821',
+        'dl_no_21' => 'KA-DK-21-104822',
+        'logo_path' => '',
+        'invoice_footer' => 'Thank you for choosing Pharmacia. Medicines once sold will not be taken back without original invoice. Get well soon!',
+        'currency_symbol' => '₹',
+        'low_stock_threshold' => '50',
+        'expiry_alert_days' => '180',
+    ];
+}
+
+/**
+ * Ensure `settings` table exists and contains default keys (safe idempotent upgrade).
+ */
+function ensure_settings_table(mysqli $conn): void
+{
+    if (!empty($_SESSION['schema_settings_ok'])) {
+        return;
+    }
+    try {
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `settings` (
+              `setting_key` VARCHAR(64) NOT NULL,
+              `setting_value` TEXT NOT NULL,
+              `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              PRIMARY KEY (`setting_key`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+        $defaults = default_pharmacy_settings();
+        $stmt = $conn->prepare('INSERT IGNORE INTO `settings` (`setting_key`, `setting_value`) VALUES (?, ?)');
+        if ($stmt) {
+            foreach ($defaults as $k => $v) {
+                $stmt->bind_param('ss', $k, $v);
+                $stmt->execute();
+            }
+            $stmt->close();
+        }
+        $_SESSION['schema_settings_ok'] = true;
+    } catch (Throwable $e) {
+        // Ignore if permissions prohibit DDL; fallback defaults remain usable.
+    }
+}
+
+/**
+ * Ensure `meds` has `hsn_code`, `gst_percent`, and `mrp` columns (safe idempotent upgrade).
+ */
+function ensure_meds_gst_columns(mysqli $conn): void
+{
+    if (!empty($_SESSION['schema_meds_gst_ok'])) {
+        return;
+    }
+    try {
+        $columns = [];
+        $res = $conn->query('SHOW COLUMNS FROM `meds`');
+        if ($res) {
+            while ($row = $res->fetch_assoc()) {
+                $columns[$row['Field']] = true;
+            }
+            $res->free();
+        }
+        $addedMrp = false;
+        if (!isset($columns['mrp'])) {
+            $conn->query('ALTER TABLE `meds` ADD COLUMN `mrp` DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER `med_price`');
+            $addedMrp = true;
+        }
+        if (!isset($columns['hsn_code'])) {
+            $conn->query("ALTER TABLE `meds` ADD COLUMN `hsn_code` VARCHAR(20) NOT NULL DEFAULT '' AFTER `mrp`");
+        }
+        if (!isset($columns['gst_percent'])) {
+            $conn->query('ALTER TABLE `meds` ADD COLUMN `gst_percent` DECIMAL(5,2) NOT NULL DEFAULT 12.00 AFTER `hsn_code`');
+        }
+        if ($addedMrp) {
+            $conn->query('UPDATE `meds` SET `mrp` = `med_price` WHERE `mrp` = 0.00 AND `med_price` > 0.00');
+        }
+        $_SESSION['schema_meds_gst_ok'] = true;
+    } catch (Throwable $e) {
+        // Ignore if permissions prohibit ALTER.
+    }
+}
 
 /**
  * Ensure `sales.status` column exists for Draft vs Finalized POS tracking
@@ -29,6 +121,603 @@ function ensure_sales_status_column(mysqli $conn): void
     } catch (Throwable $e) {
         // Ignore if permissions prohibit ALTER; callers should still handle safely.
     }
+}
+
+/**
+ * Ensure GST columns on `sales`/`sales_items`, `sales_payments` table, and upgraded `TOTAL_AMT` routine exist.
+ */
+function ensure_sales_gst_and_payments_schema(mysqli $conn): void
+{
+    ensure_sales_status_column($conn);
+    if (!empty($_SESSION['schema_sales_gst_ok'])) {
+        return;
+    }
+    try {
+        $salesCols = [];
+        $resS = $conn->query('SHOW COLUMNS FROM `sales`');
+        if ($resS) {
+            while ($row = $resS->fetch_assoc()) {
+                $salesCols[$row['Field']] = true;
+            }
+            $resS->free();
+        }
+        $salesAlters = [
+            'subtotal_amt' => "ADD COLUMN `subtotal_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER `s_time`",
+            'bill_discount_type' => "ADD COLUMN `bill_discount_type` ENUM('none', 'percent', 'amount') NOT NULL DEFAULT 'none' AFTER `subtotal_amt`",
+            'bill_discount_value' => "ADD COLUMN `bill_discount_value` DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER `bill_discount_type`",
+            'bill_discount_amt' => "ADD COLUMN `bill_discount_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER `bill_discount_value`",
+            'taxable_amt' => "ADD COLUMN `taxable_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER `bill_discount_amt`",
+            'cgst_amt' => "ADD COLUMN `cgst_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER `taxable_amt`",
+            'sgst_amt' => "ADD COLUMN `sgst_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER `cgst_amt`",
+            'round_off' => "ADD COLUMN `round_off` DECIMAL(6,2) NOT NULL DEFAULT 0.00 AFTER `sgst_amt`",
+        ];
+        foreach ($salesAlters as $col => $clause) {
+            if (!isset($salesCols[$col])) {
+                $conn->query('ALTER TABLE `sales` ' . $clause);
+            }
+        }
+
+        $itemCols = [];
+        $resI = $conn->query('SHOW COLUMNS FROM `sales_items`');
+        if ($resI) {
+            while ($row = $resI->fetch_assoc()) {
+                $itemCols[$row['Field']] = true;
+            }
+            $resI->free();
+        }
+        $itemAlters = [
+            'hsn_code' => "ADD COLUMN `hsn_code` VARCHAR(20) NOT NULL DEFAULT '' AFTER `sale_qty`",
+            'mrp' => "ADD COLUMN `mrp` DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER `hsn_code`",
+            'unit_price' => "ADD COLUMN `unit_price` DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER `mrp`",
+            'gst_percent' => "ADD COLUMN `gst_percent` DECIMAL(5,2) NOT NULL DEFAULT 0.00 AFTER `unit_price`",
+            'taxable_amt' => "ADD COLUMN `taxable_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER `gst_percent`",
+            'cgst_amt' => "ADD COLUMN `cgst_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER `taxable_amt`",
+            'sgst_amt' => "ADD COLUMN `sgst_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER `cgst_amt`",
+        ];
+        foreach ($itemAlters as $col => $clause) {
+            if (!isset($itemCols[$col])) {
+                $conn->query('ALTER TABLE `sales_items` ' . $clause);
+            }
+        }
+
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `sales_payments` (
+              `payment_id` INT NOT NULL AUTO_INCREMENT,
+              `sale_id` INT NOT NULL,
+              `payment_mode` ENUM('Cash', 'UPI', 'Card', 'Credit') NOT NULL DEFAULT 'Cash',
+              `amount` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+              `reference_no` VARCHAR(100) DEFAULT NULL,
+              `paid_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`payment_id`),
+              KEY `idx_sp_sale` (`sale_id`),
+              KEY `idx_sp_mode` (`payment_mode`),
+              CONSTRAINT `fk_sp_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`sale_id`)
+                ON DELETE CASCADE ON UPDATE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        // Upgrade TOTAL_AMT stored procedure if running on an older database dump
+        $needsSpUpgrade = true;
+        $resProc = $conn->query('SHOW CREATE PROCEDURE `TOTAL_AMT`');
+        if ($resProc) {
+            $procRow = $resProc->fetch_assoc();
+            $resProc->free();
+            $createSql = (string)($procRow['Create Procedure'] ?? '');
+            if (strpos($createSql, 'round_off') !== false && strpos($createSql, 'bill_discount_amt') !== false) {
+                $needsSpUpgrade = false;
+            }
+        }
+        if ($needsSpUpgrade) {
+            $conn->query('DROP PROCEDURE IF EXISTS `TOTAL_AMT`');
+            $conn->query(
+                "CREATE PROCEDURE `TOTAL_AMT`(IN `sid` INT, OUT `total` DECIMAL(10,2))
+                BEGIN
+                  DECLARE `v_status` VARCHAR(20) DEFAULT 'Draft';
+                  DECLARE `v_existing_total` DECIMAL(10,2) DEFAULT 0.00;
+                  DECLARE `v_subtotal` DECIMAL(10,2) DEFAULT 0.00;
+                  DECLARE `v_disc_type` VARCHAR(16) DEFAULT 'none';
+                  DECLARE `v_disc_val` DECIMAL(10,2) DEFAULT 0.00;
+                  DECLARE `v_bill_disc` DECIMAL(10,2) DEFAULT 0.00;
+                  DECLARE `v_loyalty_disc` DECIMAL(10,2) DEFAULT 0.00;
+                  DECLARE `v_ratio` DECIMAL(14,8) DEFAULT 1.00000000;
+                  DECLARE `v_taxable` DECIMAL(10,2) DEFAULT 0.00;
+                  DECLARE `v_cgst` DECIMAL(10,2) DEFAULT 0.00;
+                  DECLARE `v_sgst` DECIMAL(10,2) DEFAULT 0.00;
+                  DECLARE `v_net_before_round` DECIMAL(10,2) DEFAULT 0.00;
+                  DECLARE `v_rounded` DECIMAL(10,2) DEFAULT 0.00;
+                  DECLARE `v_round_off` DECIMAL(6,2) DEFAULT 0.00;
+
+                  SELECT COALESCE(`status`, 'Draft'),
+                         COALESCE(`total_amt`, 0.00),
+                         COALESCE(`bill_discount_type`, 'none'),
+                         COALESCE(`bill_discount_value`, 0.00),
+                         COALESCE(`discount_amt`, 0.00)
+                  INTO `v_status`, `v_existing_total`, `v_disc_type`, `v_disc_val`, `v_loyalty_disc`
+                  FROM `sales`
+                  WHERE `sale_id` = `sid`
+                  LIMIT 1;
+
+                  IF `v_status` = 'Finalized' THEN
+                    SET `total` = `v_existing_total`;
+                  ELSE
+                    SELECT COALESCE(SUM(`tot_price`), 0.00) INTO `v_subtotal`
+                    FROM `sales_items`
+                    WHERE `sale_id` = `sid`;
+
+                    IF `v_disc_type` = 'percent' THEN
+                      SET `v_bill_disc` = LEAST(`v_subtotal`, ROUND(`v_subtotal` * LEAST(100.00, GREATEST(0.00, `v_disc_val`)) / 100.00, 2));
+                    ELSEIF `v_disc_type` = 'amount' THEN
+                      SET `v_bill_disc` = LEAST(`v_subtotal`, GREATEST(0.00, `v_disc_val`));
+                    ELSE
+                      SET `v_bill_disc` = 0.00;
+                    END IF;
+
+                    IF `v_subtotal` > 0 THEN
+                      SET `v_ratio` = (`v_subtotal` - `v_bill_disc`) / `v_subtotal`;
+                    ELSE
+                      SET `v_ratio` = 1.00000000;
+                    END IF;
+
+                    UPDATE `sales_items`
+                    SET `taxable_amt` = ROUND(ROUND(`tot_price` * `v_ratio`, 2) / (1 + (`gst_percent` / 100.0)), 2),
+                        `cgst_amt` = ROUND((ROUND(`tot_price` * `v_ratio`, 2) - ROUND(ROUND(`tot_price` * `v_ratio`, 2) / (1 + (`gst_percent` / 100.0)), 2)) / 2.0, 2),
+                        `sgst_amt` = ROUND((ROUND(`tot_price` * `v_ratio`, 2) - ROUND(ROUND(`tot_price` * `v_ratio`, 2) / (1 + (`gst_percent` / 100.0)), 2)) - ROUND((ROUND(`tot_price` * `v_ratio`, 2) - ROUND(ROUND(`tot_price` * `v_ratio`, 2) / (1 + (`gst_percent` / 100.0)), 2)) / 2.0, 2), 2)
+                    WHERE `sale_id` = `sid`;
+
+                    SELECT COALESCE(SUM(`taxable_amt`), 0.00),
+                           COALESCE(SUM(`cgst_amt`), 0.00),
+                           COALESCE(SUM(`sgst_amt`), 0.00)
+                    INTO `v_taxable`, `v_cgst`, `v_sgst`
+                    FROM `sales_items`
+                    WHERE `sale_id` = `sid`;
+
+                    SET `v_loyalty_disc` = LEAST(GREATEST(0.00, `v_loyalty_disc`), GREATEST(0.00, `v_subtotal` - `v_bill_disc`));
+                    SET `v_net_before_round` = GREATEST(0.00, ROUND(`v_subtotal` - `v_bill_disc` - `v_loyalty_disc`, 2));
+                    SET `v_rounded` = ROUND(`v_net_before_round`, 0);
+                    SET `v_round_off` = ROUND(`v_rounded` - `v_net_before_round`, 2);
+                    SET `total` = `v_rounded`;
+
+                    UPDATE `sales`
+                    SET `subtotal_amt` = `v_subtotal`,
+                        `bill_discount_amt` = `v_bill_disc`,
+                        `discount_amt` = `v_loyalty_disc`,
+                        `taxable_amt` = `v_taxable`,
+                        `cgst_amt` = `v_cgst`,
+                        `sgst_amt` = `v_sgst`,
+                        `round_off` = `v_round_off`,
+                        `total_amt` = `total`
+                    WHERE `sale_id` = `sid` AND `status` <> 'Finalized';
+                  END IF;
+                END"
+            );
+        }
+
+        $_SESSION['schema_sales_gst_ok'] = true;
+    } catch (Throwable $e) {
+        // Ignore if permissions prohibit DDL.
+    }
+}
+
+/**
+ * Run all idempotent v2.1 schema checks in one call.
+ */
+function ensure_pharmacy_upgrade_schema(mysqli $conn): void
+{
+    ensure_settings_table($conn);
+    ensure_meds_gst_columns($conn);
+    ensure_sales_gst_and_payments_schema($conn);
+}
+
+/**
+ * Load all pharmacy settings merged over defaults and initialize currency symbol.
+ */
+function get_pharmacy_settings(mysqli $conn, bool $refresh = false): array
+{
+    static $cache = null;
+    if ($cache !== null && !$refresh) {
+        return $cache;
+    }
+
+    ensure_settings_table($conn);
+    $settings = default_pharmacy_settings();
+    try {
+        $res = $conn->query('SELECT `setting_key`, `setting_value` FROM `settings`');
+        if ($res) {
+            while ($row = $res->fetch_assoc()) {
+                $k = (string)$row['setting_key'];
+                if (array_key_exists($k, $settings)) {
+                    $settings[$k] = (string)$row['setting_value'];
+                }
+            }
+            $res->free();
+        }
+    } catch (Throwable $e) {
+        // Keep defaults on error.
+    }
+
+    if (function_exists('set_currency_symbol')) {
+        set_currency_symbol($settings['currency_symbol'] ?? '₹');
+    }
+
+    $cache = $settings;
+    return $cache;
+}
+
+function get_setting(mysqli $conn, string $key, string $default = ''): string
+{
+    $all = get_pharmacy_settings($conn);
+    return isset($all[$key]) ? (string)$all[$key] : $default;
+}
+
+/**
+ * Persist pharmacy settings atomically using prepared statements.
+ */
+function save_pharmacy_settings(mysqli $conn, array $values): void
+{
+    ensure_settings_table($conn);
+    $allowed = array_keys(default_pharmacy_settings());
+
+    $conn->begin_transaction();
+    try {
+        $stmt = $conn->prepare(
+            'INSERT INTO `settings` (`setting_key`, `setting_value`) VALUES (?, ?)
+             ON DUPLICATE KEY UPDATE `setting_value` = VALUES(`setting_value`)'
+        );
+        if (!$stmt) {
+            throw new RuntimeException('Unable to prepare settings update.');
+        }
+        foreach ($values as $key => $val) {
+            if (!in_array($key, $allowed, true)) {
+                continue;
+            }
+            $strVal = (string)$val;
+            $stmt->bind_param('ss', $key, $strVal);
+            $stmt->execute();
+        }
+        $stmt->close();
+        $conn->commit();
+    } catch (Throwable $e) {
+        $conn->rollback();
+        throw $e;
+    }
+
+    // Refresh static cache and global currency symbol
+    get_pharmacy_settings($conn, true);
+}
+
+/**
+ * Allowed Indian GST rate slabs for pharmacy goods.
+ */
+function allowed_gst_rates(): array
+{
+    return [0.0, 5.0, 12.0, 18.0, 28.0];
+}
+
+function normalize_gst_rate($rate): float
+{
+    $val = round((float)$rate, 2);
+    foreach (allowed_gst_rates() as $allowed) {
+        if (abs($val - $allowed) < 0.001) {
+            return $allowed;
+        }
+    }
+    return 12.0;
+}
+
+/**
+ * Allowed payment modes for POS split payments.
+ */
+function allowed_payment_modes(): array
+{
+    return ['Cash', 'UPI', 'Card', 'Credit'];
+}
+
+/**
+ * Compute tax-inclusive GST breakdown (intra-state CGST + SGST) for a line amount.
+ * Guarantee: taxable + cgst + sgst === round(grossAmount, 2).
+ */
+function calculate_line_gst_inclusive(float $grossAmount, float $gstPercent): array
+{
+    $gross = max(0.0, round($grossAmount, 2));
+    $rate = max(0.0, round($gstPercent, 2));
+    if ($gross <= 0.0 || $rate <= 0.0) {
+        return [
+            'gross' => $gross,
+            'gst_percent' => $rate,
+            'taxable' => $gross,
+            'gst_total' => 0.0,
+            'cgst' => 0.0,
+            'sgst' => 0.0,
+        ];
+    }
+
+    $taxable = round($gross / (1.0 + ($rate / 100.0)), 2, PHP_ROUND_HALF_UP);
+    $gstTotal = round($gross - $taxable, 2, PHP_ROUND_HALF_UP);
+    $cgst = round($gstTotal / 2.0, 2, PHP_ROUND_HALF_UP);
+    $sgst = round($gstTotal - $cgst, 2, PHP_ROUND_HALF_UP);
+
+    return [
+        'gross' => $gross,
+        'gst_percent' => $rate,
+        'taxable' => $taxable,
+        'gst_total' => $gstTotal,
+        'cgst' => $cgst,
+        'sgst' => $sgst,
+    ];
+}
+
+/**
+ * Compute complete invoice GST, bill discount, loyalty discount, round-off, and per-rate summary.
+ * Matches the `TOTAL_AMT` MySQL stored procedure identically.
+ */
+function calculate_invoice_totals(
+    array $items,
+    string $billDiscountType = 'none',
+    float $billDiscountValue = 0.0,
+    float $loyaltyDiscount = 0.0
+): array {
+    $subtotal = 0.0;
+    foreach ($items as $it) {
+        $subtotal += (float)($it['tot_price'] ?? 0);
+    }
+    $subtotal = round($subtotal, 2, PHP_ROUND_HALF_UP);
+
+    if (!in_array($billDiscountType, ['none', 'percent', 'amount'], true)) {
+        $billDiscountType = 'none';
+    }
+    $billDiscountValue = max(0.0, round($billDiscountValue, 2, PHP_ROUND_HALF_UP));
+
+    if ($billDiscountType === 'percent') {
+        $cappedPct = min(100.0, $billDiscountValue);
+        $billDiscountAmt = min($subtotal, round(($subtotal * $cappedPct) / 100.0, 2, PHP_ROUND_HALF_UP));
+    } elseif ($billDiscountType === 'amount') {
+        $billDiscountAmt = min($subtotal, $billDiscountValue);
+    } else {
+        $billDiscountValue = 0.0;
+        $billDiscountAmt = 0.0;
+    }
+
+    $ratio = $subtotal > 0.0 ? (($subtotal - $billDiscountAmt) / $subtotal) : 1.0;
+
+    $totalTaxable = 0.0;
+    $totalCgst = 0.0;
+    $totalSgst = 0.0;
+    $rateSummary = [];
+    $computedLines = [];
+
+    foreach ($items as $it) {
+        $lineGross = round((float)($it['tot_price'] ?? 0), 2, PHP_ROUND_HALF_UP);
+        $lineRate = round((float)($it['gst_percent'] ?? 0), 2, PHP_ROUND_HALF_UP);
+        $effGross = round($lineGross * $ratio, 2, PHP_ROUND_HALF_UP);
+        $gst = calculate_line_gst_inclusive($effGross, $lineRate);
+
+        $totalTaxable = round($totalTaxable + $gst['taxable'], 2, PHP_ROUND_HALF_UP);
+        $totalCgst = round($totalCgst + $gst['cgst'], 2, PHP_ROUND_HALF_UP);
+        $totalSgst = round($totalSgst + $gst['sgst'], 2, PHP_ROUND_HALF_UP);
+
+        $rateKey = number_format($lineRate, 2, '.', '');
+        if (!isset($rateSummary[$rateKey])) {
+            $rateSummary[$rateKey] = [
+                'gst_percent' => $lineRate,
+                'cgst_rate' => round($lineRate / 2.0, 2),
+                'sgst_rate' => round($lineRate / 2.0, 2),
+                'taxable' => 0.0,
+                'cgst' => 0.0,
+                'sgst' => 0.0,
+                'total_tax' => 0.0,
+                'total_value' => 0.0,
+            ];
+        }
+        $rateSummary[$rateKey]['taxable'] = round($rateSummary[$rateKey]['taxable'] + $gst['taxable'], 2, PHP_ROUND_HALF_UP);
+        $rateSummary[$rateKey]['cgst'] = round($rateSummary[$rateKey]['cgst'] + $gst['cgst'], 2, PHP_ROUND_HALF_UP);
+        $rateSummary[$rateKey]['sgst'] = round($rateSummary[$rateKey]['sgst'] + $gst['sgst'], 2, PHP_ROUND_HALF_UP);
+        $rateSummary[$rateKey]['total_tax'] = round($rateSummary[$rateKey]['total_tax'] + $gst['gst_total'], 2, PHP_ROUND_HALF_UP);
+        $rateSummary[$rateKey]['total_value'] = round($rateSummary[$rateKey]['total_value'] + $effGross, 2, PHP_ROUND_HALF_UP);
+
+        $it['eff_gross'] = $effGross;
+        $it['taxable_amt'] = $gst['taxable'];
+        $it['cgst_amt'] = $gst['cgst'];
+        $it['sgst_amt'] = $gst['sgst'];
+        $computedLines[] = $it;
+    }
+
+    ksort($rateSummary, SORT_NUMERIC);
+
+    $afterBillDisc = max(0.0, round($subtotal - $billDiscountAmt, 2, PHP_ROUND_HALF_UP));
+    $loyaltyDiscount = min(max(0.0, round($loyaltyDiscount, 2, PHP_ROUND_HALF_UP)), $afterBillDisc);
+    $netBeforeRound = max(0.0, round($afterBillDisc - $loyaltyDiscount, 2, PHP_ROUND_HALF_UP));
+    $grandTotal = round($netBeforeRound, 0, PHP_ROUND_HALF_UP);
+    $roundOff = round($grandTotal - $netBeforeRound, 2, PHP_ROUND_HALF_UP);
+
+    return [
+        'subtotal' => $subtotal,
+        'bill_discount_type' => $billDiscountType,
+        'bill_discount_value' => $billDiscountValue,
+        'bill_discount_amt' => $billDiscountAmt,
+        'loyalty_discount' => $loyaltyDiscount,
+        'taxable_amt' => $totalTaxable,
+        'cgst_amt' => $totalCgst,
+        'sgst_amt' => $totalSgst,
+        'total_gst' => round($totalCgst + $totalSgst, 2, PHP_ROUND_HALF_UP),
+        'net_before_round' => $netBeforeRound,
+        'round_off' => $roundOff,
+        'grand_total' => $grandTotal,
+        'rate_summary' => array_values($rateSummary),
+        'lines' => $computedLines,
+    ];
+}
+
+/**
+ * Convert a numeric invoice amount to words (Indian numbering system: Thousand, Lakh, Crore).
+ */
+function amount_in_words(float $amount, string $currencySymbol = '₹'): string
+{
+    $currencyNames = [
+        '₹' => ['Rupees', 'Paise'],
+        'INR' => ['Rupees', 'Paise'],
+        'Rs' => ['Rupees', 'Paise'],
+        '$' => ['Dollars', 'Cents'],
+        '€' => ['Euros', 'Cents'],
+        '£' => ['Pounds', 'Pence'],
+    ];
+    [$majorUnit, $minorUnit] = $currencyNames[trim($currencySymbol)] ?? ['Rupees', 'Paise'];
+
+    $amount = max(0.0, round($amount, 2, PHP_ROUND_HALF_UP));
+    $whole = (int)floor($amount);
+    $paise = (int)round(($amount - $whole) * 100);
+    if ($paise === 100) {
+        $whole++;
+        $paise = 0;
+    }
+
+    $ones = [
+        '', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine',
+        'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen',
+        'Seventeen', 'Eighteen', 'Nineteen',
+    ];
+    $tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+
+    $twoDigits = function (int $n) use ($ones, $tens): string {
+        if ($n < 20) {
+            return $ones[$n];
+        }
+        return trim($tens[(int)floor($n / 10)] . ($n % 10 > 0 ? ' ' . $ones[$n % 10] : ''));
+    };
+
+    $convertWhole = function (int $num) use ($ones, $twoDigits): string {
+        if ($num === 0) {
+            return 'Zero';
+        }
+        $parts = [];
+        $crore = (int)floor($num / 10000000);
+        $num %= 10000000;
+        if ($crore > 0) {
+            $parts[] = ($crore < 100 ? $twoDigits($crore) : (string)$crore) . ' Crore';
+        }
+        $lakh = (int)floor($num / 100000);
+        $num %= 100000;
+        if ($lakh > 0) {
+            $parts[] = $twoDigits($lakh) . ' Lakh';
+        }
+        $thousand = (int)floor($num / 1000);
+        $num %= 1000;
+        if ($thousand > 0) {
+            $parts[] = $twoDigits($thousand) . ' Thousand';
+        }
+        $hundred = (int)floor($num / 100);
+        $rem = $num % 100;
+        if ($hundred > 0) {
+            $parts[] = $ones[$hundred] . ' Hundred';
+        }
+        if ($rem > 0) {
+            $parts[] = $twoDigits($rem);
+        }
+        return implode(' ', $parts);
+    };
+
+    $words = $majorUnit . ' ' . $convertWhole($whole);
+    if ($paise > 0) {
+        $words .= ' and ' . $twoDigits($paise) . ' ' . $minorUnit;
+    }
+    return $words . ' Only';
+}
+
+/**
+ * Parse and validate split payment rows submitted from POS checkout.
+ * If no split payment arrays are present in POST, defaults to a single Cash payment matching expectedTotal.
+ * Throws RuntimeException on invalid payment mode, negative amount, or sum mismatch.
+ */
+function parse_and_validate_split_payments(array $post, float $expectedTotal): array
+{
+    $expected = max(0.0, round($expectedTotal, 2, PHP_ROUND_HALF_UP));
+    $allowed = allowed_payment_modes();
+
+    if (!isset($post['payment_mode']) && !isset($post['payment_amount'])) {
+        return $expected > 0.0
+            ? [['mode' => 'Cash', 'amount' => $expected, 'reference_no' => null]]
+            : [];
+    }
+
+    $modes = is_array($post['payment_mode'] ?? null) ? $post['payment_mode'] : [(string)($post['payment_mode'] ?? 'Cash')];
+    $amounts = is_array($post['payment_amount'] ?? null) ? $post['payment_amount'] : [(string)($post['payment_amount'] ?? '0')];
+    $refs = is_array($post['payment_ref'] ?? null) ? $post['payment_ref'] : [(string)($post['payment_ref'] ?? '')];
+
+    $count = max(count($modes), count($amounts));
+    $payments = [];
+    $sum = 0.0;
+
+    for ($i = 0; $i < $count; $i++) {
+        $mode = trim((string)($modes[$i] ?? 'Cash'));
+        $rawAmt = trim((string)($amounts[$i] ?? ''));
+        $ref = trim((string)($refs[$i] ?? ''));
+
+        if ($rawAmt === '' && $ref === '') {
+            continue;
+        }
+        if (!is_numeric($rawAmt)) {
+            throw new RuntimeException('Payment amount must be a valid number.');
+        }
+        $amt = round((float)$rawAmt, 2, PHP_ROUND_HALF_UP);
+        if ($amt < 0) {
+            throw new RuntimeException('Payment amount cannot be negative.');
+        }
+        if ($amt === 0.0 && $expected > 0.0) {
+            continue;
+        }
+        if (!in_array($mode, $allowed, true)) {
+            throw new RuntimeException('Invalid payment mode selected.');
+        }
+        if (strlen($ref) > 100) {
+            $ref = substr($ref, 0, 100);
+        }
+
+        $payments[] = [
+            'mode' => $mode,
+            'amount' => $amt,
+            'reference_no' => $ref !== '' ? $ref : null,
+        ];
+        $sum = round($sum + $amt, 2, PHP_ROUND_HALF_UP);
+    }
+
+    if ($expected > 0.0 && empty($payments)) {
+        throw new RuntimeException('Please enter at least one payment matching the invoice total (' . format_currency($expected) . ').');
+    }
+
+    if (abs($sum - $expected) > 0.001) {
+        throw new RuntimeException(
+            'Split payment total (' . format_currency($sum) . ') must exactly equal the invoice total (' . format_currency($expected) . ').'
+        );
+    }
+
+    return $payments;
+}
+
+/**
+ * Fetch recorded split payments for a sale invoice.
+ */
+function fetch_sale_payments(mysqli $conn, int $saleId): array
+{
+    if ($saleId <= 0) {
+        return [];
+    }
+    ensure_sales_gst_and_payments_schema($conn);
+    $payments = [];
+    $stmt = $conn->prepare(
+        'SELECT payment_id, payment_mode, amount, reference_no, paid_at
+         FROM sales_payments
+         WHERE sale_id = ?
+         ORDER BY payment_id ASC'
+    );
+    if ($stmt) {
+        $stmt->bind_param('i', $saleId);
+        $stmt->execute();
+        $res = $stmt->get_result();
+        while ($row = $res->fetch_assoc()) {
+            $payments[] = $row;
+        }
+        $stmt->close();
+    }
+    return $payments;
 }
 
 /**
@@ -290,4 +979,79 @@ function save_prescription_upload(array $file): ?string
     }
 
     return 'uploads/prescriptions/' . $filename;
+}
+
+/**
+ * Safely store an uploaded pharmacy logo image (PNG, JPG, WEBP up to 2 MB).
+ * Uses strict extension allowlist, real MIME type (finfo), magic-byte signature, and getimagesize validation.
+ * Returns relative file path on success, null if no file was uploaded, or throws RuntimeException on error.
+ */
+function save_logo_upload(array $file): ?string
+{
+    if (!isset($file['error']) || $file['error'] === UPLOAD_ERR_NO_FILE) {
+        return null;
+    }
+    if ($file['error'] !== UPLOAD_ERR_OK) {
+        throw new RuntimeException('Logo upload failed (error code ' . (int)$file['error'] . ').');
+    }
+    $tmpPath = (string)($file['tmp_name'] ?? '');
+    if ($tmpPath === '' || !is_uploaded_file($tmpPath)) {
+        throw new RuntimeException('Invalid logo upload source.');
+    }
+    if (($file['size'] ?? 0) <= 0 || ($file['size'] ?? 0) > 2 * 1024 * 1024) {
+        throw new RuntimeException('Logo file must be between 1 byte and 2 MB.');
+    }
+
+    $ext = strtolower(pathinfo((string)($file['name'] ?? ''), PATHINFO_EXTENSION));
+    $allowedMap = [
+        'jpg' => 'image/jpeg',
+        'jpeg' => 'image/jpeg',
+        'png' => 'image/png',
+        'webp' => 'image/webp',
+    ];
+    if (!isset($allowedMap[$ext])) {
+        throw new RuntimeException('Allowed logo file types: PNG, JPG, or WEBP.');
+    }
+
+    if (function_exists('finfo_open')) {
+        $finfo = finfo_open(FILEINFO_MIME_TYPE);
+        $detectedMime = $finfo ? finfo_file($finfo, $tmpPath) : false;
+        if ($finfo) {
+            finfo_close($finfo);
+        }
+        if ($detectedMime !== $allowedMap[$ext]) {
+            throw new RuntimeException('Uploaded logo content does not match its declared file extension.');
+        }
+    }
+
+    // Explicit magic-byte signature validation
+    $fh = fopen($tmpPath, 'rb');
+    $sig = $fh ? fread($fh, 12) : '';
+    if ($fh) {
+        fclose($fh);
+    }
+    $magicOk = false;
+    if ($ext === 'png') {
+        $magicOk = substr($sig, 0, 8) === "\x89PNG\r\n\x1a\n";
+    } elseif ($ext === 'jpg' || $ext === 'jpeg') {
+        $magicOk = substr($sig, 0, 3) === "\xFF\xD8\xFF";
+    } elseif ($ext === 'webp') {
+        $magicOk = substr($sig, 0, 4) === 'RIFF' && substr($sig, 8, 4) === 'WEBP';
+    }
+    if (!$magicOk || @getimagesize($tmpPath) === false) {
+        throw new RuntimeException('Uploaded logo image is invalid or corrupted.');
+    }
+
+    $uploadDir = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'uploads' . DIRECTORY_SEPARATOR . 'logos';
+    if (!is_dir($uploadDir) && !mkdir($uploadDir, 0755, true)) {
+        throw new RuntimeException('Could not initialize logo uploads directory.');
+    }
+
+    $filename = 'logo_' . date('Ymd_His') . '_' . bin2hex(random_bytes(8)) . '.' . $ext;
+    $destPath = $uploadDir . DIRECTORY_SEPARATOR . $filename;
+    if (!move_uploaded_file($tmpPath, $destPath)) {
+        throw new RuntimeException('Could not save uploaded logo file.');
+    }
+
+    return 'uploads/logos/' . $filename;
 }

@@ -2,12 +2,15 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_admin();
+ensure_pharmacy_upgrade_schema($conn);
+get_pharmacy_settings($conn);
 
 $rows = [];
 $res = $conn->query(
-    'SELECT med_id, med_name, med_qty, min_stock, category, med_price, location_rack, barcode, composition, requires_rx
+    'SELECT med_id, med_name, med_qty, min_stock, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, composition, requires_rx
      FROM meds ORDER BY med_id ASC'
 );
 if ($res) {
@@ -57,20 +60,23 @@ render_page_start('Medicine Inventory', 'admin', (string)$_SESSION['user'], 'Man
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="inventory-table" command="--sort" aria-description="Sortable"><span>Medicine &amp; Barcode</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="inventory-table" command="--sort" aria-description="Sortable"><span>Quantity</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="inventory-table" command="--sort" aria-description="Sortable"><span>Category</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
-          <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="inventory-table" command="--sort" aria-description="Sortable"><span>Unit Price</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
+          <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="inventory-table" command="--sort" aria-description="Sortable"><span>HSN / GST</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
+          <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="inventory-table" command="--sort" aria-description="Sortable"><span>Price / MRP</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="inventory-table" command="--sort" aria-description="Sortable"><span>Rack</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col">Actions</th>
         </tr>
       </thead>
       <tbody>
         <?php if (empty($rows)): ?>
-          <tr data-empty-row><td colspan="7" class="empty-state">No medicines in inventory yet. <a href="inventory-add.php">Add your first medicine</a>.</td></tr>
+          <tr data-empty-row><td colspan="8" class="empty-state">No medicines in inventory yet. <a href="inventory-add.php">Add your first medicine</a>.</td></tr>
         <?php else: ?>
           <?php foreach ($rows as $row):
             $qty = (int)$row['med_qty'];
             $minStock = (int)($row['min_stock'] ?? 50);
             $badgeClass = $qty <= 0 ? 'badge-danger' : ($qty < $minStock ? 'badge-warning' : 'badge-success');
             $rowStatus = $qty <= 0 ? 'out' : ($qty < $minStock ? 'low' : 'healthy');
+            $mrpVal = (float)($row['mrp'] ?? 0) > 0 ? (float)$row['mrp'] : (float)$row['med_price'];
+            $gstVal = (float)($row['gst_percent'] ?? 12);
           ?>
             <tr data-status="<?= $rowStatus ?>">
               <td class="num" data-value="<?= (int)$row['med_id'] ?>">#<?= (int)$row['med_id'] ?></td>
@@ -85,7 +91,16 @@ render_page_start('Medicine Inventory', 'admin', (string)$_SESSION['user'], 'Man
               </td>
               <td class="num" data-value="<?= $qty ?>"><span class="badge <?= $badgeClass ?>"><?= $qty ?> units</span></td>
               <td><span class="badge badge-neutral"><?= e($row['category']) ?></span></td>
-              <td class="num" data-value="<?= (float)$row['med_price'] ?>"><?= e(format_currency($row['med_price'])) ?></td>
+              <td>
+                <code><?= e($row['hsn_code'] !== '' ? $row['hsn_code'] : '—') ?></code>
+                <div class="field-hint">GST <?= e(rtrim(rtrim(number_format($gstVal, 2), '0'), '.')) ?>%</div>
+              </td>
+              <td class="num" data-value="<?= (float)$row['med_price'] ?>">
+                <strong><?= e(format_currency($row['med_price'])) ?></strong>
+                <?php if (abs($mrpVal - (float)$row['med_price']) >= 0.01): ?>
+                  <div class="field-hint">MRP <?= e(format_currency($mrpVal)) ?></div>
+                <?php endif; ?>
+              </td>
               <td><?= e($row['location_rack']) ?></td>
               <td>
                 <div class="table-actions">

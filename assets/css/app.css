@@ -1726,6 +1726,270 @@ dialog.modal-dialog::backdrop {
   display: none;
 }
 
+/* ==========================================================================
+   Pharmacy Settings, GST Tax Invoice & Split Payments
+   ========================================================================== */
+
+.settings-logo-bar {
+  margin-block-start: 1.25rem;
+  padding-block-start: 1rem;
+  border-block-start: 1px solid var(--border-color);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.settings-logo-preview {
+  max-block-size: 64px;
+  max-inline-size: 180px;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  padding: 0.25rem;
+  background: var(--bg-surface-alt);
+}
+
+.invoice-brand-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 1rem;
+  padding-block-end: 1rem;
+  margin-block-end: 1rem;
+  border-block-end: 2px solid var(--border-color);
+}
+
+.invoice-brand-logo {
+  max-block-size: 68px;
+  max-inline-size: 160px;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  flex-shrink: 0;
+}
+
+.invoice-brand-info {
+  flex: 1;
+  min-inline-size: 0;
+}
+
+.invoice-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.invoice-brand-name {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.invoice-brand-address {
+  margin-block-start: 0.2rem;
+  font-size: 0.88rem;
+  color: var(--text-secondary);
+}
+
+.invoice-brand-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1.1rem;
+  margin-block-start: 0.45rem;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}
+
+.invoice-summary-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(280px, 1fr);
+  gap: 1.25rem;
+  margin-block-start: 1.25rem;
+  align-items: start;
+}
+
+.invoice-sub-heading {
+  margin: 0 0 0.5rem;
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.compact-table th,
+.compact-table td {
+  padding: 0.48rem 0.65rem;
+  font-size: 0.84rem;
+}
+
+.compact-table tfoot td {
+  background: var(--bg-surface-alt);
+  border-block-start: 2px solid var(--border-color);
+}
+
+.invoice-totals-box {
+  background: var(--bg-surface-alt);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  padding: 1rem 1.15rem;
+}
+
+.invoice-totals-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.totals-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  font-size: 0.9rem;
+}
+
+.totals-row dt {
+  color: var(--text-secondary);
+}
+
+.totals-row dd {
+  margin: 0;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.totals-row.is-subtle dt,
+.totals-row.is-subtle dd {
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.totals-row.is-grand {
+  margin-block-start: 0.35rem;
+  padding-block-start: 0.65rem;
+  border-block-start: 2px solid var(--border-color);
+  font-size: 1.1rem;
+}
+
+.totals-row.is-grand dt,
+.totals-row.is-grand dd {
+  font-weight: 800;
+  color: var(--accent-text);
+}
+
+.invoice-amount-words {
+  margin-block-start: 0.85rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px dashed var(--border-color);
+  font-size: 0.84rem;
+  color: var(--text-secondary);
+}
+
+.invoice-footer-note {
+  margin-block-start: 1.25rem;
+  padding-block-start: 0.85rem;
+  border-block-start: 1px dashed var(--border-color);
+  text-align: center;
+  font-size: 0.84rem;
+  color: var(--text-secondary);
+}
+
+.checkout-panel {
+  margin-block-start: 1.35rem;
+  padding: 1.15rem;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-alt);
+  border: 1px solid var(--border-color);
+}
+
+.checkout-live-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 0.65rem;
+  margin-block-end: 1rem;
+}
+
+.checkout-live-strip > div {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 0.55rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+}
+
+.checkout-live-strip small {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.checkout-live-strip strong {
+  font-size: 0.96rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.checkout-live-strip > div.is-accent {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.checkout-live-strip > div.is-accent strong {
+  color: var(--accent-text);
+  font-size: 1.05rem;
+}
+
+.split-payments-box {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 0.9rem 1rem;
+}
+
+.payment-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.payment-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 0.9fr) minmax(130px, 0.9fr) minmax(160px, 1.4fr) auto;
+  gap: 0.65rem;
+  align-items: end;
+}
+
+.payment-row-actions {
+  display: flex;
+  align-items: center;
+  padding-block-end: 0.15rem;
+}
+
+@media (max-width: 900px) {
+  .invoice-summary-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .payment-row {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+@media (max-width: 560px) {
+  .payment-row {
+    grid-template-columns: 1fr;
+  }
+
+  .invoice-brand-header {
+    flex-direction: column;
+  }
+}
+
 @media (forced-colors: active) {
   .nav-link.is-active,
   .chip-btn[aria-pressed="true"],
@@ -1833,5 +2097,22 @@ dialog.modal-dialog::backdrop {
     box-shadow: none;
     max-block-size: none;
     overflow: visible;
+  }
+
+  .invoice-items-table th,
+  .invoice-items-table td {
+    padding: 0.35rem 0.45rem;
+    font-size: 0.78rem;
+  }
+
+  .invoice-summary-grid {
+    grid-template-columns: 1.3fr 1fr;
+    gap: 0.85rem;
+  }
+
+  .invoice-totals-box,
+  .invoice-amount-words {
+    background: #ffffff;
+    border-color: #cbd5e1;
   }
 }

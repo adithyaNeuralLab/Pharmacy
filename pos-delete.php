@@ -4,7 +4,7 @@ require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_admin();
-ensure_sales_status_column($conn);
+ensure_pharmacy_upgrade_schema($conn);
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !verify_csrf()) {
     redirect_with_flash('pos2.php', 'error', 'Invalid item removal request.');

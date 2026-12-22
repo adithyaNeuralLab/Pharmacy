@@ -5,6 +5,7 @@
 
 require_once __DIR__ . '/auth.php';
 require_once __DIR__ . '/icons.php';
+require_once __DIR__ . '/pharmacy_helpers.php';
 
 function nav_sections_for_role(string $role): array
 {
@@ -142,6 +143,23 @@ function nav_sections_for_role(string $role): array
                         'icon' => 'chart',
                         'matches' => ['salesreport.php'],
                     ],
+                    [
+                        'label' => 'GST Summary Report',
+                        'href' => 'gstreport.php',
+                        'icon' => 'percent',
+                        'matches' => ['gstreport.php'],
+                    ],
+                ],
+            ],
+            [
+                'heading' => 'Configuration',
+                'items' => [
+                    [
+                        'label' => 'Pharmacy Settings',
+                        'href' => 'settings.php',
+                        'icon' => 'settings',
+                        'matches' => ['settings.php'],
+                    ],
                 ],
             ],
         ];
@@ -223,6 +241,9 @@ function nav_sections_for_role(string $role): array
 
 function render_page_start(string $title, string $role, string $userLabel, string $subtitle = '', string $headerActions = ''): void
 {
+    if (isset($GLOBALS['conn']) && $GLOBALS['conn'] instanceof mysqli && function_exists('get_pharmacy_settings')) {
+        get_pharmacy_settings($GLOBALS['conn']);
+    }
     $activePage = basename($_SERVER['PHP_SELF']);
     $navSections = nav_sections_for_role($role);
     $logoutHref = $role === 'admin' ? 'logout.php' : 'logout1.php';

@@ -10,6 +10,8 @@ CREATE DATABASE IF NOT EXISTS `pharmacy`
 USE `pharmacy`;
 
 SET FOREIGN_KEY_CHECKS = 0;
+DROP TABLE IF EXISTS `sales_payments`;
+DROP TABLE IF EXISTS `settings`;
 DROP TABLE IF EXISTS `loyalty_transactions`;
 DROP TABLE IF EXISTS `returns`;
 DROP TABLE IF EXISTS `purchase_order_items`;
@@ -27,6 +29,16 @@ DROP TABLE IF EXISTS `suppliers`;
 DROP TABLE IF EXISTS `meds`;
 DROP TABLE IF EXISTS `employee`;
 SET FOREIGN_KEY_CHECKS = 1;
+
+-- ----------------------------------------------------------------------------
+-- 0. Pharmacy Settings (Key / Value Configuration)
+-- ----------------------------------------------------------------------------
+CREATE TABLE `settings` (
+  `setting_key` VARCHAR(64) NOT NULL,
+  `setting_value` TEXT NOT NULL,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`setting_key`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------
 -- 1. Employees
@@ -82,6 +94,9 @@ CREATE TABLE `meds` (
   `med_qty` INT NOT NULL DEFAULT 0,
   `category` VARCHAR(50) NOT NULL,
   `med_price` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `mrp` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `hsn_code` VARCHAR(20) NOT NULL DEFAULT '',
+  `gst_percent` DECIMAL(5,2) NOT NULL DEFAULT 12.00,
   `location_rack` VARCHAR(50) NOT NULL,
   `barcode` VARCHAR(64) DEFAULT NULL,
   `min_stock` INT NOT NULL DEFAULT 50,
@@ -229,6 +244,14 @@ CREATE TABLE `sales` (
   `c_id` INT NOT NULL,
   `s_date` DATE DEFAULT NULL,
   `s_time` TIME DEFAULT NULL,
+  `subtotal_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `bill_discount_type` ENUM('none', 'percent', 'amount') NOT NULL DEFAULT 'none',
+  `bill_discount_value` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `bill_discount_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `taxable_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `cgst_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `sgst_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `round_off` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
   `total_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
   `discount_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
   `points_redeemed` INT NOT NULL DEFAULT 0,
@@ -254,6 +277,13 @@ CREATE TABLE `sales_items` (
   `sale_id` INT NOT NULL,
   `med_id` INT NOT NULL,
   `sale_qty` INT NOT NULL,
+  `hsn_code` VARCHAR(20) NOT NULL DEFAULT '',
+  `mrp` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `unit_price` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `gst_percent` DECIMAL(5,2) NOT NULL DEFAULT 0.00,
+  `taxable_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `cgst_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `sgst_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
   `tot_price` DECIMAL(10,2) NOT NULL,
   `batch_no` VARCHAR(60) DEFAULT NULL,
   PRIMARY KEY (`sale_id`, `med_id`),
@@ -261,6 +291,23 @@ CREATE TABLE `sales_items` (
     ON DELETE CASCADE ON UPDATE CASCADE,
   CONSTRAINT `fk_si_med` FOREIGN KEY (`med_id`) REFERENCES `meds` (`med_id`)
     ON DELETE RESTRICT ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------------------------
+-- 11b. Split Sales Payments (Cash / UPI / Card / Credit)
+-- ----------------------------------------------------------------------------
+CREATE TABLE `sales_payments` (
+  `payment_id` INT NOT NULL AUTO_INCREMENT,
+  `sale_id` INT NOT NULL,
+  `payment_mode` ENUM('Cash', 'UPI', 'Card', 'Credit') NOT NULL DEFAULT 'Cash',
+  `amount` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `reference_no` VARCHAR(100) DEFAULT NULL,
+  `paid_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`payment_id`),
+  KEY `idx_sp_sale` (`sale_id`),
+  KEY `idx_sp_mode` (`payment_mode`),
+  CONSTRAINT `fk_sp_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`sale_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------
@@ -406,8 +453,9 @@ BEGIN
   WHERE `med_id` = OLD.med_id;
 
   UPDATE `sales`
-  SET `total_amt` = GREATEST(0.00, COALESCE((SELECT SUM(`tot_price`) FROM `sales_items` WHERE `sale_id` = OLD.sale_id), 0.00) - `discount_amt`)
-  WHERE `sale_id` = OLD.sale_id;
+  SET `subtotal_amt` = COALESCE((SELECT SUM(`tot_price`) FROM `sales_items` WHERE `sale_id` = OLD.sale_id), 0.00),
+      `total_amt` = GREATEST(0.00, ROUND(COALESCE((SELECT SUM(`tot_price`) FROM `sales_items` WHERE `sale_id` = OLD.sale_id), 0.00) - `bill_discount_amt` - `discount_amt`, 0))
+  WHERE `sale_id` = OLD.sale_id AND `status` <> 'Finalized';
 END$$
 
 -- ============================================================================
@@ -417,23 +465,82 @@ END$$
 DROP PROCEDURE IF EXISTS `TOTAL_AMT`$$
 CREATE PROCEDURE `TOTAL_AMT`(IN `sid` INT, OUT `total` DECIMAL(10,2))
 BEGIN
-  DECLARE `raw_total` DECIMAL(10,2) DEFAULT 0.00;
-  DECLARE `disc` DECIMAL(10,2) DEFAULT 0.00;
+  DECLARE `v_status` VARCHAR(20) DEFAULT 'Draft';
+  DECLARE `v_existing_total` DECIMAL(10,2) DEFAULT 0.00;
+  DECLARE `v_subtotal` DECIMAL(10,2) DEFAULT 0.00;
+  DECLARE `v_disc_type` VARCHAR(16) DEFAULT 'none';
+  DECLARE `v_disc_val` DECIMAL(10,2) DEFAULT 0.00;
+  DECLARE `v_bill_disc` DECIMAL(10,2) DEFAULT 0.00;
+  DECLARE `v_loyalty_disc` DECIMAL(10,2) DEFAULT 0.00;
+  DECLARE `v_ratio` DECIMAL(14,8) DEFAULT 1.00000000;
+  DECLARE `v_taxable` DECIMAL(10,2) DEFAULT 0.00;
+  DECLARE `v_cgst` DECIMAL(10,2) DEFAULT 0.00;
+  DECLARE `v_sgst` DECIMAL(10,2) DEFAULT 0.00;
+  DECLARE `v_net_before_round` DECIMAL(10,2) DEFAULT 0.00;
+  DECLARE `v_rounded` DECIMAL(10,2) DEFAULT 0.00;
+  DECLARE `v_round_off` DECIMAL(6,2) DEFAULT 0.00;
 
-  SELECT COALESCE(SUM(`tot_price`), 0.00) INTO `raw_total`
-  FROM `sales_items`
-  WHERE `sale_id` = `sid`;
-
-  SELECT COALESCE(`discount_amt`, 0.00) INTO `disc`
+  SELECT COALESCE(`status`, 'Draft'),
+         COALESCE(`total_amt`, 0.00),
+         COALESCE(`bill_discount_type`, 'none'),
+         COALESCE(`bill_discount_value`, 0.00),
+         COALESCE(`discount_amt`, 0.00)
+  INTO `v_status`, `v_existing_total`, `v_disc_type`, `v_disc_val`, `v_loyalty_disc`
   FROM `sales`
   WHERE `sale_id` = `sid`
   LIMIT 1;
 
-  SET `total` = GREATEST(0.00, `raw_total` - `disc`);
+  IF `v_status` = 'Finalized' THEN
+    SET `total` = `v_existing_total`;
+  ELSE
+    SELECT COALESCE(SUM(`tot_price`), 0.00) INTO `v_subtotal`
+    FROM `sales_items`
+    WHERE `sale_id` = `sid`;
 
-  UPDATE `sales`
-  SET `total_amt` = `total`
-  WHERE `sale_id` = `sid`;
+    IF `v_disc_type` = 'percent' THEN
+      SET `v_bill_disc` = LEAST(`v_subtotal`, ROUND(`v_subtotal` * LEAST(100.00, GREATEST(0.00, `v_disc_val`)) / 100.00, 2));
+    ELSEIF `v_disc_type` = 'amount' THEN
+      SET `v_bill_disc` = LEAST(`v_subtotal`, GREATEST(0.00, `v_disc_val`));
+    ELSE
+      SET `v_bill_disc` = 0.00;
+    END IF;
+
+    IF `v_subtotal` > 0 THEN
+      SET `v_ratio` = (`v_subtotal` - `v_bill_disc`) / `v_subtotal`;
+    ELSE
+      SET `v_ratio` = 1.00000000;
+    END IF;
+
+    UPDATE `sales_items`
+    SET `taxable_amt` = ROUND(ROUND(`tot_price` * `v_ratio`, 2) / (1 + (`gst_percent` / 100.0)), 2),
+        `cgst_amt` = ROUND((ROUND(`tot_price` * `v_ratio`, 2) - ROUND(ROUND(`tot_price` * `v_ratio`, 2) / (1 + (`gst_percent` / 100.0)), 2)) / 2.0, 2),
+        `sgst_amt` = ROUND((ROUND(`tot_price` * `v_ratio`, 2) - ROUND(ROUND(`tot_price` * `v_ratio`, 2) / (1 + (`gst_percent` / 100.0)), 2)) - ROUND((ROUND(`tot_price` * `v_ratio`, 2) - ROUND(ROUND(`tot_price` * `v_ratio`, 2) / (1 + (`gst_percent` / 100.0)), 2)) / 2.0, 2), 2)
+    WHERE `sale_id` = `sid`;
+
+    SELECT COALESCE(SUM(`taxable_amt`), 0.00),
+           COALESCE(SUM(`cgst_amt`), 0.00),
+           COALESCE(SUM(`sgst_amt`), 0.00)
+    INTO `v_taxable`, `v_cgst`, `v_sgst`
+    FROM `sales_items`
+    WHERE `sale_id` = `sid`;
+
+    SET `v_loyalty_disc` = LEAST(GREATEST(0.00, `v_loyalty_disc`), GREATEST(0.00, `v_subtotal` - `v_bill_disc`));
+    SET `v_net_before_round` = GREATEST(0.00, ROUND(`v_subtotal` - `v_bill_disc` - `v_loyalty_disc`, 2));
+    SET `v_rounded` = ROUND(`v_net_before_round`, 0);
+    SET `v_round_off` = ROUND(`v_rounded` - `v_net_before_round`, 2);
+    SET `total` = `v_rounded`;
+
+    UPDATE `sales`
+    SET `subtotal_amt` = `v_subtotal`,
+        `bill_discount_amt` = `v_bill_disc`,
+        `discount_amt` = `v_loyalty_disc`,
+        `taxable_amt` = `v_taxable`,
+        `cgst_amt` = `v_cgst`,
+        `sgst_amt` = `v_sgst`,
+        `round_off` = `v_round_off`,
+        `total_amt` = `total`
+    WHERE `sale_id` = `sid` AND `status` <> 'Finalized';
+  END IF;
 END$$
 
 DROP PROCEDURE IF EXISTS `STOCK`$$
@@ -448,9 +555,16 @@ END$$
 DROP PROCEDURE IF EXISTS `EXPIRY`$$
 CREATE PROCEDURE `EXPIRY`()
 BEGIN
+  DECLARE `v_days` INT DEFAULT 180;
+  SELECT COALESCE(MAX(CAST(`setting_value` AS UNSIGNED)), 180) INTO `v_days`
+  FROM `settings`
+  WHERE `setting_key` = 'expiry_alert_days';
+  IF `v_days` <= 0 THEN
+    SET `v_days` = 180;
+  END IF;
   SELECT `p_id`, `sup_id`, `med_id`, `p_qty`, `p_cost`, `pur_date`, `mfg_date`, `exp_date`
   FROM `purchase`
-  WHERE `exp_date` <= DATE_ADD(CURDATE(), INTERVAL 6 MONTH)
+  WHERE `exp_date` <= DATE_ADD(CURDATE(), INTERVAL `v_days` DAY)
   ORDER BY `exp_date` ASC;
 END$$
 
@@ -463,12 +577,15 @@ BEGIN
     `med_qty` AS `medqty`,
     `category` AS `medcategory`,
     `med_price` AS `medprice`,
+    `mrp` AS `medmrp`,
+    `hsn_code` AS `medhsn`,
+    `gst_percent` AS `medgst`,
     `location_rack` AS `medlocation`,
     `barcode` AS `medbarcode`,
     `composition` AS `medcomposition`,
     `requires_rx` AS `requiresrx`
   FROM `meds`
-  WHERE CONCAT_WS(' ', `med_id`, `med_name`, `category`, `location_rack`, COALESCE(`barcode`, ''), `composition`) LIKE CONCAT('%', `query_str`, '%')
+  WHERE CONCAT_WS(' ', `med_id`, `med_name`, `category`, `location_rack`, COALESCE(`barcode`, ''), `hsn_code`, `composition`) LIKE CONCAT('%', `query_str`, '%')
   ORDER BY `med_name` ASC;
 END$$
 
@@ -501,8 +618,21 @@ END$$
 DELIMITER ;
 
 -- ============================================================================
--- Seed Data (Demo Accounts & Rich Sample Pharmacy Dataset)
+-- Seed Data (Settings, Demo Accounts & Rich Sample Pharmacy Dataset)
 -- ============================================================================
+
+INSERT INTO `settings` (`setting_key`, `setting_value`) VALUES
+('pharmacy_name', 'Pharmacia Pharmacy & Drug Store'),
+('pharmacy_address', 'Main Pharmacy Block, Puttur, Karnataka - 574201'),
+('pharmacy_phone', '+91 98765 00001'),
+('gstin', '29AABCP1234F1Z5'),
+('dl_no_20', 'KA-DK-20-104821'),
+('dl_no_21', 'KA-DK-21-104822'),
+('logo_path', ''),
+('invoice_footer', 'Thank you for choosing Pharmacia. Medicines once sold will not be taken back without original invoice. Get well soon!'),
+('currency_symbol', '₹'),
+('low_stock_threshold', '50'),
+('expiry_alert_days', '180');
 
 INSERT INTO `employee` (`e_id`, `e_fname`, `e_lname`, `bdate`, `e_age`, `e_sex`, `e_type`, `e_jdate`, `e_sal`, `e_phno`, `e_mail`, `e_add`) VALUES
 (1, 'Admin', 'Manager', '1990-05-14', 35, 'Male', 'Manager', '2021-01-10', 65000.00, '9876500001', 'admin@pharmacia.local', 'Main Pharmacy Block, Puttur'),
@@ -516,15 +646,15 @@ INSERT INTO `emplogin` (`e_id`, `e_username`, `e_pass`) VALUES
 (2, 'pharmacist', '$2y$12$TcXo8YmMvy8TovRj4Ox8xuE8ATs1gt1mtCpC5vAKRYsYAx7Od6TaC'),
 (3, 'rohan', '$2y$12$q.7lCZMgtnaVcFY1c5LEM..GZQ9wgeovArxFC7lfmLRVxlL4wcjZi');
 
-INSERT INTO `meds` (`med_id`, `med_name`, `med_qty`, `category`, `med_price`, `location_rack`, `barcode`, `min_stock`, `reorder_qty`, `composition`, `contraindications`, `requires_rx`) VALUES
-(101, 'Paracetamol 500mg', 240, 'Tablet', 18.50, 'Rack A-1', '8901010001015', 50, 150, 'Acetaminophen (Paracetamol) 500mg', 'Severe hepatic impairment, chronic alcohol dependency', 0),
-(102, 'Amoxicillin 250mg', 32, 'Capsule', 64.00, 'Rack A-2', '8901010001022', 50, 100, 'Amoxicillin Trihydrate 250mg', 'Penicillin or beta-lactam hypersensitivity', 1),
-(103, 'Cough Relief Syrup 100ml', 85, 'Syrup', 112.00, 'Rack B-1', '8901010001039', 40, 80, 'Dextromethorphan 10mg + Chlorpheniramine 2mg / 5ml', 'MAO inhibitor therapy within 14 days, narrow-angle glaucoma', 0),
-(104, 'Cetirizine 10mg', 18, 'Tablet', 24.00, 'Rack A-3', '8901010001046', 50, 120, 'Cetirizine Hydrochloride 10mg', 'End-stage renal disease (CrCl < 10 ml/min)', 0),
-(105, 'Azithromycin 500mg', 110, 'Tablet', 95.00, 'Rack C-1', '8901010001053', 40, 80, 'Azithromycin Dihydrate 500mg', 'History of cholestatic jaundice or QT prolongation', 1),
-(106, 'Omeprazole 20mg', 40, 'Capsule', 52.50, 'Rack C-2', '8901010001060', 50, 100, 'Omeprazole Magnesium 20mg', 'Known hypersensitivity to proton pump inhibitors', 0),
-(107, 'Vitamin D3 Drops', 60, 'Drops', 145.00, 'Rack B-3', '8901010001077', 30, 60, 'Cholecalciferol (Vitamin D3) 800 IU/ml', 'Hypercalcemia, hypervitaminosis D', 0),
-(108, 'Ibuprofen 400mg', 155, 'Tablet', 32.00, 'Rack A-4', '8901010001084', 50, 150, 'Ibuprofen 400mg (NSAID)', 'Active peptic ulcer, severe renal/heart failure, 3rd trimester pregnancy', 0);
+INSERT INTO `meds` (`med_id`, `med_name`, `med_qty`, `category`, `med_price`, `mrp`, `hsn_code`, `gst_percent`, `location_rack`, `barcode`, `min_stock`, `reorder_qty`, `composition`, `contraindications`, `requires_rx`) VALUES
+(101, 'Paracetamol 500mg', 240, 'Tablet', 18.50, 18.50, '30049099', 12.00, 'Rack A-1', '8901010001015', 50, 150, 'Acetaminophen (Paracetamol) 500mg', 'Severe hepatic impairment, chronic alcohol dependency', 0),
+(102, 'Amoxicillin 250mg', 32, 'Capsule', 64.00, 64.00, '30041020', 12.00, 'Rack A-2', '8901010001022', 50, 100, 'Amoxicillin Trihydrate 250mg', 'Penicillin or beta-lactam hypersensitivity', 1),
+(103, 'Cough Relief Syrup 100ml', 85, 'Syrup', 112.00, 112.00, '30049069', 12.00, 'Rack B-1', '8901010001039', 40, 80, 'Dextromethorphan 10mg + Chlorpheniramine 2mg / 5ml', 'MAO inhibitor therapy within 14 days, narrow-angle glaucoma', 0),
+(104, 'Cetirizine 10mg', 18, 'Tablet', 24.00, 24.00, '30049099', 5.00, 'Rack A-3', '8901010001046', 50, 120, 'Cetirizine Hydrochloride 10mg', 'End-stage renal disease (CrCl < 10 ml/min)', 0),
+(105, 'Azithromycin 500mg', 110, 'Tablet', 95.00, 95.00, '30042064', 12.00, 'Rack C-1', '8901010001053', 40, 80, 'Azithromycin Dihydrate 500mg', 'History of cholestatic jaundice or QT prolongation', 1),
+(106, 'Omeprazole 20mg', 40, 'Capsule', 52.50, 52.50, '30049099', 12.00, 'Rack C-2', '8901010001060', 50, 100, 'Omeprazole Magnesium 20mg', 'Known hypersensitivity to proton pump inhibitors', 0),
+(107, 'Vitamin D3 Drops', 60, 'Drops', 145.00, 145.00, '30045020', 18.00, 'Rack B-3', '8901010001077', 30, 60, 'Cholecalciferol (Vitamin D3) 800 IU/ml', 'Hypercalcemia, hypervitaminosis D', 0),
+(108, 'Ibuprofen 400mg', 155, 'Tablet', 32.00, 32.00, '30049099', 5.00, 'Rack A-4', '8901010001084', 50, 150, 'Ibuprofen 400mg (NSAID)', 'Active peptic ulcer, severe renal/heart failure, 3rd trimester pregnancy', 0);
 
 INSERT INTO `suppliers` (`sup_id`, `sup_name`, `sup_add`, `sup_phno`, `sup_mail`) VALUES
 (201, 'MedCore Distributors', 'Industrial Estate, Bengaluru', '9900112233', 'orders@medcore.in'),
@@ -575,17 +705,23 @@ INSERT INTO `prescriptions` (`rx_id`, `c_id`, `doctor_name`, `rx_date`, `notes`,
 (2, 402, 'Dr. Shreya Kamath', CURDATE(), 'Azithromycin 500mg OD x 3 days + Omeprazole 20mg', 'Pending', NULL, NULL);
 
 DROP TRIGGER IF EXISTS `trg_sales_items_after_insert`;
-INSERT INTO `sales` (`sale_id`, `c_id`, `s_date`, `s_time`, `total_amt`, `discount_amt`, `points_redeemed`, `points_earned`, `status`, `e_id`) VALUES
-(1, 401, DATE_SUB(CURDATE(), INTERVAL 5 DAY), '10:15:00', 261.00, 0.00, 0, 26, 'Finalized', 2),
-(2, 402, DATE_SUB(CURDATE(), INTERVAL 2 DAY), '15:40:00', 224.00, 0.00, 0, 22, 'Finalized', 1),
-(3, 403, CURDATE(), '09:30:00', 190.00, 0.00, 0, 19, 'Finalized', 2);
+INSERT INTO `sales` (`sale_id`, `c_id`, `s_date`, `s_time`, `subtotal_amt`, `bill_discount_type`, `bill_discount_value`, `bill_discount_amt`, `taxable_amt`, `cgst_amt`, `sgst_amt`, `round_off`, `total_amt`, `discount_amt`, `points_redeemed`, `points_earned`, `status`, `e_id`) VALUES
+(1, 401, DATE_SUB(CURDATE(), INTERVAL 5 DAY), '10:15:00', 261.00, 'none', 0.00, 0.00, 233.04, 13.98, 13.98, 0.00, 261.00, 0.00, 0, 26, 'Finalized', 2),
+(2, 402, DATE_SUB(CURDATE(), INTERVAL 2 DAY), '15:40:00', 224.00, 'none', 0.00, 0.00, 205.72, 9.15, 9.13, 0.00, 224.00, 0.00, 0, 22, 'Finalized', 1),
+(3, 403, CURDATE(), '09:30:00', 190.00, 'none', 0.00, 0.00, 169.64, 10.18, 10.18, 0.00, 190.00, 0.00, 0, 19, 'Finalized', 2);
 
-INSERT INTO `sales_items` (`sale_id`, `med_id`, `sale_qty`, `tot_price`, `batch_no`) VALUES
-(1, 101, 2, 37.00, 'BCH-101A'),
-(1, 103, 2, 224.00, 'BCH-103A'),
-(2, 102, 2, 128.00, 'BCH-102A'),
-(2, 104, 4, 96.00, 'BCH-104A'),
-(3, 105, 2, 190.00, 'BCH-105A');
+INSERT INTO `sales_items` (`sale_id`, `med_id`, `sale_qty`, `hsn_code`, `mrp`, `unit_price`, `gst_percent`, `taxable_amt`, `cgst_amt`, `sgst_amt`, `tot_price`, `batch_no`) VALUES
+(1, 101, 2, '30049099', 18.50, 18.50, 12.00, 33.04, 1.98, 1.98, 37.00, 'BCH-101A'),
+(1, 103, 2, '30049069', 112.00, 112.00, 12.00, 200.00, 12.00, 12.00, 224.00, 'BCH-103A'),
+(2, 102, 2, '30041020', 64.00, 64.00, 12.00, 114.29, 6.86, 6.85, 128.00, 'BCH-102A'),
+(2, 104, 4, '30049099', 24.00, 24.00, 5.00, 91.43, 2.29, 2.28, 96.00, 'BCH-104A'),
+(3, 105, 2, '30042064', 95.00, 95.00, 12.00, 169.64, 10.18, 10.18, 190.00, 'BCH-105A');
+
+INSERT INTO `sales_payments` (`sale_id`, `payment_mode`, `amount`, `reference_no`) VALUES
+(1, 'UPI', 200.00, 'UPI4029182736'),
+(1, 'Cash', 61.00, NULL),
+(2, 'Card', 224.00, 'CARD-4821'),
+(3, 'Cash', 190.00, NULL);
 
 DELIMITER $$
 CREATE TRIGGER `trg_sales_items_after_insert`

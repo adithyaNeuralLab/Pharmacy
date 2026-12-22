@@ -1,0 +1,863 @@
+<?php
+/**
+ * Shared POS Checkout Processor & Printable GST Tax Invoice Renderer.
+ * Used by both pos2.php (Admin) and pharm-pos2.php (Pharmacist) to keep logic DRY and consistent.
+ */
+
+require_once __DIR__ . '/auth.php';
+require_once __DIR__ . '/icons.php';
+require_once __DIR__ . '/pharmacy_helpers.php';
+
+/**
+ * Atomically finalize a Draft sale invoice with bill discount, loyalty redemption,
+ * GST calculation via TOTAL_AMT, round-off, split payment validation, and immutability lock.
+ */
+function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, array $post): array
+{
+    if ($sid <= 0) {
+        return ['ok' => false, 'error' => 'Invalid invoice ID.'];
+    }
+
+    $conn->begin_transaction();
+    try {
+        if ($restrictEmployeeId !== null) {
+            $stmtLock = $conn->prepare(
+                'SELECT s.sale_id, s.c_id, s.e_id, s.rx_id, s.status, s.points_earned, s.points_redeemed, c.loyalty_points
+                 FROM sales s
+                 INNER JOIN customer c ON c.c_id = s.c_id
+                 WHERE s.sale_id = ? AND s.e_id = ? LIMIT 1 FOR UPDATE'
+            );
+            $stmtLock->bind_param('ii', $sid, $restrictEmployeeId);
+        } else {
+            $stmtLock = $conn->prepare(
+                'SELECT s.sale_id, s.c_id, s.e_id, s.rx_id, s.status, s.points_earned, s.points_redeemed, c.loyalty_points
+                 FROM sales s
+                 INNER JOIN customer c ON c.c_id = s.c_id
+                 WHERE s.sale_id = ? LIMIT 1 FOR UPDATE'
+            );
+            $stmtLock->bind_param('i', $sid);
+        }
+        $stmtLock->execute();
+        $sRow = $stmtLock->get_result()->fetch_assoc();
+        $stmtLock->close();
+
+        if (!$sRow) {
+            throw new RuntimeException('Invoice #' . $sid . ' was not found or cannot be accessed.');
+        }
+
+        $alreadySettled = (($sRow['status'] ?? 'Finalized') === 'Finalized');
+        if ($alreadySettled) {
+            throw new RuntimeException('Invoice #' . $sid . ' is already finalized and immutable.');
+        }
+
+        $stmtItems = $conn->prepare(
+            'SELECT si.med_id, si.sale_qty, si.tot_price,
+                    COALESCE(si.gst_percent, m.gst_percent, 0) AS gst_percent
+             FROM sales_items si
+             LEFT JOIN meds m ON m.med_id = si.med_id
+             WHERE si.sale_id = ?
+             FOR UPDATE'
+        );
+        $stmtItems->bind_param('i', $sid);
+        $stmtItems->execute();
+        $resItems = $stmtItems->get_result();
+        $items = [];
+        while ($row = $resItems->fetch_assoc()) {
+            $items[] = $row;
+        }
+        $stmtItems->close();
+
+        if (empty($items)) {
+            throw new RuntimeException('Cannot finalize an empty invoice. Add at least one medicine first.');
+        }
+
+        // Validate bill-level discount
+        $billDiscType = trim((string)($post['bill_discount_type'] ?? 'none'));
+        if (!in_array($billDiscType, ['none', 'percent', 'amount'], true)) {
+            throw new RuntimeException('Invalid bill discount type.');
+        }
+        $rawDiscVal = trim((string)($post['bill_discount_value'] ?? '0'));
+        if ($rawDiscVal !== '' && !is_numeric($rawDiscVal)) {
+            throw new RuntimeException('Bill discount value must be a valid number.');
+        }
+        $billDiscVal = max(0.0, round((float)$rawDiscVal, 2, PHP_ROUND_HALF_UP));
+        if ($billDiscType === 'percent' && $billDiscVal > 100.0) {
+            throw new RuntimeException('Percentage bill discount cannot exceed 100%.');
+        }
+        if ($billDiscType === 'none') {
+            $billDiscVal = 0.0;
+        }
+
+        // First pass to know bill subtotal after bill discount for capping loyalty redemption
+        $preCalc = calculate_invoice_totals($items, $billDiscType, $billDiscVal, 0.0);
+        $afterBillDisc = max(0.0, round($preCalc['subtotal'] - $preCalc['bill_discount_amt'], 2, PHP_ROUND_HALF_UP));
+
+        $availPts = max(0, (int)$sRow['loyalty_points']);
+        $requestedRedeem = max(0, (int)($post['redeem_points'] ?? 0));
+        $redeem = min($requestedRedeem, $availPts, (int)floor($afterBillDisc));
+        $loyaltyDiscountAmt = (float)$redeem;
+
+        $calc = calculate_invoice_totals($items, $billDiscType, $billDiscVal, $loyaltyDiscountAmt);
+        $netTotal = $calc['grand_total'];
+
+        // Strictly validate split payments sum == invoice grand total before persisting
+        $payments = parse_and_validate_split_payments($post, $netTotal);
+
+        $earned = (int)floor($netTotal / 10);
+
+        // Save discount & loyalty inputs on Draft sale, then invoke TOTAL_AMT stored procedure
+        $updDraft = $conn->prepare(
+            "UPDATE sales
+             SET bill_discount_type = ?, bill_discount_value = ?, discount_amt = ?, points_redeemed = ?, points_earned = ?
+             WHERE sale_id = ? AND status <> 'Finalized'"
+        );
+        $updDraft->bind_param('sddiii', $billDiscType, $billDiscVal, $loyaltyDiscountAmt, $redeem, $earned, $sid);
+        $updDraft->execute();
+        $updDraft->close();
+
+        // Stored procedure consistently calculates per-line GST, bill discount, loyalty discount, and round-off
+        recalculate_sale_total($conn, $sid);
+
+        // Verify stored procedure output and persist exact finalized header + lock status
+        $stmtVerify = $conn->prepare('SELECT total_amt FROM sales WHERE sale_id = ? LIMIT 1');
+        $stmtVerify->bind_param('i', $sid);
+        $stmtVerify->execute();
+        $verRow = $stmtVerify->get_result()->fetch_assoc();
+        $stmtVerify->close();
+        $spTotal = $verRow ? round((float)$verRow['total_amt'], 2) : $netTotal;
+
+        // If database permissions skipped SP auto-upgrade on legacy install, ensure exact GST columns are written
+        if (abs($spTotal - $netTotal) > 0.001) {
+            foreach ($calc['lines'] as $line) {
+                $stmtLine = $conn->prepare(
+                    'UPDATE sales_items SET taxable_amt = ?, cgst_amt = ?, sgst_amt = ? WHERE sale_id = ? AND med_id = ?'
+                );
+                $lineMedId = (int)$line['med_id'];
+                $stmtLine->bind_param('dddii', $line['taxable_amt'], $line['cgst_amt'], $line['sgst_amt'], $sid, $lineMedId);
+                $stmtLine->execute();
+                $stmtLine->close();
+            }
+            $updFallback = $conn->prepare(
+                "UPDATE sales
+                 SET subtotal_amt = ?, bill_discount_amt = ?, taxable_amt = ?, cgst_amt = ?, sgst_amt = ?, round_off = ?, total_amt = ?
+                 WHERE sale_id = ? AND status <> 'Finalized'"
+            );
+            $updFallback->bind_param(
+                'dddddddi',
+                $calc['subtotal'],
+                $calc['bill_discount_amt'],
+                $calc['taxable_amt'],
+                $calc['cgst_amt'],
+                $calc['sgst_amt'],
+                $calc['round_off'],
+                $netTotal,
+                $sid
+            );
+            $updFallback->execute();
+            $updFallback->close();
+        }
+
+        // Lock invoice permanently as Finalized
+        $updLock = $conn->prepare("UPDATE sales SET status = 'Finalized' WHERE sale_id = ? AND status <> 'Finalized'");
+        $updLock->bind_param('i', $sid);
+        $updLock->execute();
+        $updLock->close();
+
+        // Persist split payments
+        $delPay = $conn->prepare('DELETE FROM sales_payments WHERE sale_id = ?');
+        $delPay->bind_param('i', $sid);
+        $delPay->execute();
+        $delPay->close();
+
+        if (!empty($payments)) {
+            $insPay = $conn->prepare(
+                'INSERT INTO sales_payments (sale_id, payment_mode, amount, reference_no) VALUES (?, ?, ?, ?)'
+            );
+            foreach ($payments as $p) {
+                $pMode = (string)$p['mode'];
+                $pAmt = (float)$p['amount'];
+                $pRef = $p['reference_no'];
+                $insPay->bind_param('isds', $sid, $pMode, $pAmt, $pRef);
+                $insPay->execute();
+            }
+            $insPay->close();
+        }
+
+        // Loyalty points update + ledger
+        $cid = (int)$sRow['c_id'];
+        $netPtsDelta = $earned - $redeem;
+        if ($netPtsDelta !== 0) {
+            $updCust = $conn->prepare('UPDATE customer SET loyalty_points = GREATEST(0, loyalty_points + ?) WHERE c_id = ?');
+            $updCust->bind_param('ii', $netPtsDelta, $cid);
+            $updCust->execute();
+            $updCust->close();
+        }
+        if ($redeem > 0) {
+            $negRedeem = -$redeem;
+            $descRed = 'Redeemed on Invoice #' . $sid;
+            $insRed = $conn->prepare("INSERT INTO loyalty_transactions (c_id, sale_id, tx_type, points, description) VALUES (?, ?, 'Redeem', ?, ?)");
+            $insRed->bind_param('iiis', $cid, $sid, $negRedeem, $descRed);
+            $insRed->execute();
+            $insRed->close();
+        }
+        if ($earned > 0) {
+            $descEarn = 'Points earned on Invoice #' . $sid;
+            $insEarn = $conn->prepare("INSERT INTO loyalty_transactions (c_id, sale_id, tx_type, points, description) VALUES (?, ?, 'Earn', ?, ?)");
+            $insEarn->bind_param('iiis', $cid, $sid, $earned, $descEarn);
+            $insEarn->execute();
+            $insEarn->close();
+        }
+
+        // Mark linked prescription as Dispensed
+        if (!empty($sRow['rx_id'])) {
+            $rxId = (int)$sRow['rx_id'];
+            $updRx = $conn->prepare("UPDATE prescriptions SET status = 'Dispensed', sale_id = ? WHERE rx_id = ? AND status = 'Verified'");
+            $updRx->bind_param('ii', $sid, $rxId);
+            $updRx->execute();
+            $updRx->close();
+        }
+
+        $conn->commit();
+        return [
+            'ok' => true,
+            'net_total' => $netTotal,
+            'earned' => $earned,
+            'redeemed' => $redeem,
+        ];
+    } catch (RuntimeException $e) {
+        $conn->rollback();
+        return ['ok' => false, 'error' => $e->getMessage()];
+    } catch (Throwable $e) {
+        $conn->rollback();
+        return ['ok' => false, 'error' => 'Could not finalize invoice. Please try again.'];
+    }
+}
+
+/**
+ * Render the complete GST Tax Invoice + Draft Checkout & Split Payment UI.
+ */
+function render_pos_invoice_view(array $saleInfo, array $items, array $payments, array $settings, array $opts): void
+{
+    $selfUrl = $opts['self_url'] ?? 'pos2.php';
+    $pos1Url = $opts['pos1_url'] ?? 'pos1.php';
+    $deleteUrl = $opts['delete_url'] ?? 'pos-delete.php';
+    $roleLabel = $opts['role_label'] ?? 'Served by';
+    $fallbackEmp = $opts['fallback_emp'] ?? 'Admin';
+    $checkoutError = (string)($opts['error'] ?? '');
+    $postData = $opts['post'] ?? [];
+
+    $saleId = (int)$saleInfo['sale_id'];
+    $isFinalized = (($saleInfo['status'] ?? 'Finalized') === 'Finalized');
+    $availPts = max(0, (int)($saleInfo['loyalty_points'] ?? 0));
+    $currencySymbol = (string)($settings['currency_symbol'] ?? get_currency_symbol());
+
+    $billDiscType = (string)($saleInfo['bill_discount_type'] ?? 'none');
+    $billDiscVal = (float)($saleInfo['bill_discount_value'] ?? 0);
+    $loyaltyDisc = (float)($saleInfo['discount_amt'] ?? 0);
+
+    // Compute live breakdown from items (and reconcile with saved snapshot when Finalized)
+    $calc = calculate_invoice_totals($items, $billDiscType, $billDiscVal, $loyaltyDisc);
+
+    $displaySubtotal = $isFinalized && (float)($saleInfo['subtotal_amt'] ?? 0) > 0
+        ? (float)$saleInfo['subtotal_amt']
+        : $calc['subtotal'];
+    $displayBillDisc = $isFinalized
+        ? (float)($saleInfo['bill_discount_amt'] ?? $calc['bill_discount_amt'])
+        : $calc['bill_discount_amt'];
+    $displayTaxable = $isFinalized && (float)($saleInfo['taxable_amt'] ?? 0) > 0
+        ? (float)$saleInfo['taxable_amt']
+        : $calc['taxable_amt'];
+    $displayCgst = $isFinalized && ((float)($saleInfo['cgst_amt'] ?? 0) > 0 || $calc['cgst_amt'] == 0.0)
+        ? (float)($saleInfo['cgst_amt'] ?? $calc['cgst_amt'])
+        : $calc['cgst_amt'];
+    $displaySgst = $isFinalized && ((float)($saleInfo['sgst_amt'] ?? 0) > 0 || $calc['sgst_amt'] == 0.0)
+        ? (float)($saleInfo['sgst_amt'] ?? $calc['sgst_amt'])
+        : $calc['sgst_amt'];
+    $displayRoundOff = $isFinalized
+        ? (float)($saleInfo['round_off'] ?? $calc['round_off'])
+        : $calc['round_off'];
+    $displayTotal = $isFinalized
+        ? (float)$saleInfo['total_amt']
+        : $calc['grand_total'];
+
+    $maxRedeem = min($availPts, (int)floor($calc['subtotal']));
+    $hasLogo = !empty($settings['logo_path']);
+
+    // Form default values (preserve POST values when validation failed)
+    $formDiscType = (string)($postData['bill_discount_type'] ?? $billDiscType);
+    $formDiscVal = (string)($postData['bill_discount_value'] ?? ($billDiscVal > 0 ? number_format($billDiscVal, 2, '.', '') : '0'));
+    $formRedeem = (string)($postData['redeem_points'] ?? '0');
+
+    $formPayments = [];
+    if (!empty($postData['payment_mode']) && is_array($postData['payment_mode'])) {
+        $pm = $postData['payment_mode'];
+        $pa = is_array($postData['payment_amount'] ?? null) ? $postData['payment_amount'] : [];
+        $pr = is_array($postData['payment_ref'] ?? null) ? $postData['payment_ref'] : [];
+        for ($i = 0; $i < count($pm); $i++) {
+            $formPayments[] = [
+                'mode' => (string)($pm[$i] ?? 'Cash'),
+                'amount' => (string)($pa[$i] ?? ''),
+                'ref' => (string)($pr[$i] ?? ''),
+            ];
+        }
+    }
+    if (empty($formPayments)) {
+        $formPayments[] = [
+            'mode' => 'Cash',
+            'amount' => number_format($displayTotal, 2, '.', ''),
+            'ref' => '',
+        ];
+    }
+
+    // Items payload for live JS preview during Draft checkout
+    $jsItems = [];
+    foreach ($items as $it) {
+        $jsItems[] = [
+            'tot_price' => round((float)$it['tot_price'], 2),
+            'gst_percent' => round((float)($it['gst_percent'] ?? 0), 2),
+        ];
+    }
+    ?>
+
+    <?php if ($checkoutError !== ''): ?>
+      <div class="alert alert-error no-print" role="alert"><span><?= e($checkoutError) ?></span></div>
+    <?php endif; ?>
+
+    <section class="card invoice-sheet">
+      <!-- Pharmacy Header from Settings (Visible on Screen & Print) -->
+      <div class="invoice-brand-header">
+        <?php if ($hasLogo): ?>
+          <img src="logo-file.php" alt="<?= e($settings['pharmacy_name']) ?> logo" class="invoice-brand-logo">
+        <?php endif; ?>
+        <div class="invoice-brand-info">
+          <div class="invoice-title-row">
+            <h2 class="invoice-brand-name"><?= e($settings['pharmacy_name']) ?></h2>
+            <span class="badge <?= $isFinalized ? 'badge-success' : 'badge-warning' ?>">
+              <?= $isFinalized ? 'TAX INVOICE' : 'DRAFT INVOICE' ?> #<?= $saleId ?>
+            </span>
+          </div>
+          <?php if (!empty($settings['pharmacy_address'])): ?>
+            <div class="invoice-brand-address"><?= e($settings['pharmacy_address']) ?></div>
+          <?php endif; ?>
+          <div class="invoice-brand-meta">
+            <?php if (!empty($settings['pharmacy_phone'])): ?>
+              <span>Phone: <strong><?= e($settings['pharmacy_phone']) ?></strong></span>
+            <?php endif; ?>
+            <?php if (!empty($settings['gstin'])): ?>
+              <span>GSTIN: <strong><?= e($settings['gstin']) ?></strong></span>
+            <?php endif; ?>
+            <?php if (!empty($settings['dl_no_20'])): ?>
+              <span>DL No. 20: <strong><?= e($settings['dl_no_20']) ?></strong></span>
+            <?php endif; ?>
+            <?php if (!empty($settings['dl_no_21'])): ?>
+              <span>DL No. 21: <strong><?= e($settings['dl_no_21']) ?></strong></span>
+            <?php endif; ?>
+          </div>
+        </div>
+      </div>
+
+      <div class="invoice-meta">
+        <div class="invoice-meta-item">
+          <small>Customer</small>
+          <strong><?= e($saleInfo['customer_name'] ?: ('Customer #' . $saleInfo['c_id'])) ?></strong>
+          <div class="field-hint num"><?= e($saleInfo['c_phno'] ?: 'N/A') ?></div>
+        </div>
+        <div class="invoice-meta-item">
+          <small>Date &amp; Time</small>
+          <strong class="num"><?= e($saleInfo['s_date']) ?></strong>
+          <div class="field-hint num"><?= e($saleInfo['s_time']) ?></div>
+        </div>
+        <div class="invoice-meta-item">
+          <small><?= e($roleLabel) ?></small>
+          <strong><?= e($saleInfo['emp_name'] ?: $fallbackEmp) ?></strong>
+          <div class="field-hint">Loyalty: <?= $availPts ?> pts</div>
+        </div>
+        <div class="invoice-meta-item">
+          <small>Invoice Status</small>
+          <strong><?= $isFinalized ? 'Finalized (Immutable)' : 'Draft' ?></strong>
+          <div class="field-hint"><?= !empty($saleInfo['rx_id']) ? ('Linked Rx #' . (int)$saleInfo['rx_id']) : 'Walk-in / Counter' ?></div>
+        </div>
+      </div>
+
+      <!-- Line Items with HSN, MRP, Taxable, CGST, SGST -->
+      <div class="table-wrapper" tabindex="0" role="region" aria-label="Invoice line items">
+        <table class="data-table invoice-items-table">
+          <thead>
+            <tr>
+              <th scope="col">#</th>
+              <th scope="col">Medicine &amp; Batch</th>
+              <th scope="col">HSN</th>
+              <th scope="col">Qty</th>
+              <th scope="col">MRP</th>
+              <th scope="col">Rate</th>
+              <th scope="col">Taxable</th>
+              <th scope="col">GST%</th>
+              <th scope="col">CGST</th>
+              <th scope="col">SGST</th>
+              <th scope="col">Total</th>
+              <th scope="col" class="no-print">Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            <?php if (empty($calc['lines'])): ?>
+              <tr><td colspan="12" class="empty-state">No medicines in this invoice yet.</td></tr>
+            <?php else: ?>
+              <?php foreach ($calc['lines'] as $idx => $item):
+                $lineMrp = (float)($item['mrp'] ?? 0) > 0 ? (float)$item['mrp'] : (float)($item['unit_price'] ?? $item['med_price']);
+                $lineRate = (float)($item['unit_price'] ?? 0) > 0 ? (float)$item['unit_price'] : (float)$item['med_price'];
+                $lineGst = (float)($item['gst_percent'] ?? 0);
+                $lineTaxable = $isFinalized && (float)($item['saved_taxable_amt'] ?? 0) > 0 ? (float)$item['saved_taxable_amt'] : (float)$item['taxable_amt'];
+                $lineCgst = $isFinalized && ((float)($item['saved_cgst_amt'] ?? 0) > 0 || $lineGst == 0.0) ? (float)($item['saved_cgst_amt'] ?? $item['cgst_amt']) : (float)$item['cgst_amt'];
+                $lineSgst = $isFinalized && ((float)($item['saved_sgst_amt'] ?? 0) > 0 || $lineGst == 0.0) ? (float)($item['saved_sgst_amt'] ?? $item['sgst_amt']) : (float)$item['sgst_amt'];
+              ?>
+                <tr>
+                  <td class="num"><?= $idx + 1 ?></td>
+                  <td>
+                    <strong><?= e($item['med_name'] ?: ('Medicine #' . $item['med_id'])) ?></strong>
+                    <div class="field-hint">Batch: <code><?= e($item['batch_no'] ?: 'General') ?></code></div>
+                  </td>
+                  <td><code><?= e(!empty($item['hsn_code']) ? $item['hsn_code'] : '—') ?></code></td>
+                  <td class="num"><?= (int)$item['sale_qty'] ?></td>
+                  <td class="num"><?= e(format_currency($lineMrp)) ?></td>
+                  <td class="num"><?= e(format_currency($lineRate)) ?></td>
+                  <td class="num"><?= e(format_currency($lineTaxable)) ?></td>
+                  <td class="num"><?= e(rtrim(rtrim(number_format($lineGst, 2), '0'), '.')) ?>%</td>
+                  <td class="num"><?= e(format_currency($lineCgst)) ?></td>
+                  <td class="num"><?= e(format_currency($lineSgst)) ?></td>
+                  <td class="num"><strong><?= e(format_currency($item['tot_price'])) ?></strong></td>
+                  <td class="no-print">
+                    <?php if (!$isFinalized): ?>
+                      <button type="button"
+                              class="btn btn-sm btn-danger-soft"
+                              data-delete-action="<?= e($deleteUrl) ?>"
+                              data-delete-label="<?= e($item['med_name'] ?: 'Item') ?>"
+                              data-delete-params="<?= e(json_encode(['slid' => $saleId, 'mid' => (int)$item['med_id'], 'return' => 'pos2'])) ?>">
+                        <?= icon('trash', 14) ?><span>Remove</span>
+                      </button>
+                    <?php else: ?>
+                      <span class="field-hint">Locked</span>
+                    <?php endif; ?>
+                  </td>
+                </tr>
+              <?php endforeach; ?>
+            <?php endif; ?>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Per-Rate GST Summary + Totals Breakdown -->
+      <?php if (!empty($calc['lines'])): ?>
+        <div class="invoice-summary-grid">
+          <div>
+            <h3 class="invoice-sub-heading">GST Summary by Tax Rate (Intra-State)</h3>
+            <div class="table-wrapper" tabindex="0" role="region" aria-label="Per-rate GST summary">
+              <table class="data-table compact-table">
+                <thead>
+                  <tr>
+                    <th scope="col">GST Slab</th>
+                    <th scope="col">Taxable</th>
+                    <th scope="col">CGST</th>
+                    <th scope="col">SGST</th>
+                    <th scope="col">Total Tax</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <?php foreach ($calc['rate_summary'] as $rs):
+                    $halfLabel = rtrim(rtrim(number_format($rs['cgst_rate'], 2), '0'), '.');
+                    $fullLabel = rtrim(rtrim(number_format($rs['gst_percent'], 2), '0'), '.');
+                  ?>
+                    <tr>
+                      <td><strong><?= e($fullLabel) ?>%</strong> <span class="field-hint">(<?= e($halfLabel) ?>%+<?= e($halfLabel) ?>%)</span></td>
+                      <td class="num"><?= e(format_currency($rs['taxable'])) ?></td>
+                      <td class="num"><?= e(format_currency($rs['cgst'])) ?></td>
+                      <td class="num"><?= e(format_currency($rs['sgst'])) ?></td>
+                      <td class="num"><strong><?= e(format_currency($rs['total_tax'])) ?></strong></td>
+                    </tr>
+                  <?php endforeach; ?>
+                </tbody>
+                <tfoot>
+                  <tr>
+                    <td><strong>Total GST</strong></td>
+                    <td class="num"><strong><?= e(format_currency($displayTaxable)) ?></strong></td>
+                    <td class="num"><strong><?= e(format_currency($displayCgst)) ?></strong></td>
+                    <td class="num"><strong><?= e(format_currency($displaySgst)) ?></strong></td>
+                    <td class="num"><strong><?= e(format_currency($displayCgst + $displaySgst)) ?></strong></td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+
+            <?php if (!empty($payments)): ?>
+              <h3 class="invoice-sub-heading" style="margin-block-start: 1rem;">Payment Breakdown</h3>
+              <div class="table-wrapper" tabindex="0" role="region" aria-label="Payment modes">
+                <table class="data-table compact-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Mode</th>
+                      <th scope="col">Reference</th>
+                      <th scope="col">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <?php
+                    $paidSum = 0.0;
+                    foreach ($payments as $pay):
+                      $paidSum += (float)$pay['amount'];
+                    ?>
+                      <tr>
+                        <td><span class="badge badge-info"><?= e($pay['payment_mode']) ?></span></td>
+                        <td><?= !empty($pay['reference_no']) ? '<code>' . e($pay['reference_no']) . '</code>' : '<span class="field-hint">—</span>' ?></td>
+                        <td class="num"><strong><?= e(format_currency($pay['amount'])) ?></strong></td>
+                      </tr>
+                    <?php endforeach; ?>
+                  </tbody>
+                  <tfoot>
+                    <tr>
+                      <td colspan="2"><strong>Total Paid</strong></td>
+                      <td class="num"><strong><?= e(format_currency($paidSum)) ?></strong></td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            <?php endif; ?>
+          </div>
+
+          <div class="invoice-totals-box">
+            <dl class="invoice-totals-list">
+              <div class="totals-row">
+                <dt>Gross Subtotal (MRP / Tax-Incl.)</dt>
+                <dd class="num"><?= e(format_currency($displaySubtotal)) ?></dd>
+              </div>
+              <?php if ($displayBillDisc > 0): ?>
+                <div class="totals-row">
+                  <dt>
+                    Bill Discount
+                    <?php if ($billDiscType === 'percent'): ?>
+                      (<?= e(rtrim(rtrim(number_format($billDiscVal, 2), '0'), '.')) ?>%)
+                    <?php endif; ?>
+                  </dt>
+                  <dd class="num">&minus;<?= e(format_currency($displayBillDisc)) ?></dd>
+                </div>
+              <?php endif; ?>
+              <div class="totals-row is-subtle">
+                <dt>Taxable Value (Incl. in MRP)</dt>
+                <dd class="num"><?= e(format_currency($displayTaxable)) ?></dd>
+              </div>
+              <div class="totals-row is-subtle">
+                <dt>CGST + SGST (Incl. in MRP)</dt>
+                <dd class="num"><?= e(format_currency($displayCgst)) ?> + <?= e(format_currency($displaySgst)) ?></dd>
+              </div>
+              <?php if ($loyaltyDisc > 0): ?>
+                <div class="totals-row">
+                  <dt>Loyalty Discount (<?= (int)$saleInfo['points_redeemed'] ?> pts)</dt>
+                  <dd class="num">&minus;<?= e(format_currency($loyaltyDisc)) ?></dd>
+                </div>
+              <?php endif; ?>
+              <div class="totals-row">
+                <dt>Round-Off</dt>
+                <dd class="num"><?= ($displayRoundOff >= 0 ? '+' : '') . e(format_currency($displayRoundOff)) ?></dd>
+              </div>
+              <div class="totals-row is-grand">
+                <dt>Grand Total</dt>
+                <dd class="num"><?= e(format_currency($displayTotal)) ?></dd>
+              </div>
+            </dl>
+            <div class="invoice-amount-words">
+              <strong>Amount in Words:</strong> <?= e(amount_in_words($displayTotal, $currencySymbol)) ?>
+            </div>
+            <?php if ((int)($saleInfo['points_earned'] ?? 0) > 0): ?>
+              <div class="field-hint" style="margin-block-start: 0.45rem;">
+                Loyalty Earned: <strong>+<?= (int)$saleInfo['points_earned'] ?> pts</strong>
+              </div>
+            <?php endif; ?>
+          </div>
+        </div>
+      <?php endif; ?>
+
+      <!-- Interactive Draft Checkout Form (Bill Discount, Loyalty & Split Payments) -->
+      <?php if (!$isFinalized && !empty($items)): ?>
+        <form method="post" action="<?= e($selfUrl) ?>?sid=<?= $saleId ?>" id="pos-checkout-form" class="checkout-panel no-print">
+          <?= csrf_field() ?>
+          <div class="card-header" style="margin-block-end: 0.85rem;">
+            <h3 class="card-title">Finalize Bill: Discount, Loyalty &amp; Split Payments</h3>
+            <span class="badge badge-warning">Draft &mdash; Editable Until Finalized</span>
+          </div>
+
+          <div class="form-grid" style="margin-block-end: 1rem;">
+            <div class="form-field">
+              <label for="bill_discount_type">Bill-Level Discount Type</label>
+              <select id="bill_discount_type" name="bill_discount_type">
+                <option value="none"<?= $formDiscType === 'none' ? ' selected' : '' ?>>No Bill Discount</option>
+                <option value="percent"<?= $formDiscType === 'percent' ? ' selected' : '' ?>>Percentage (%)</option>
+                <option value="amount"<?= $formDiscType === 'amount' ? ' selected' : '' ?>>Flat Amount (<?= e($currencySymbol) ?>)</option>
+              </select>
+            </div>
+
+            <div class="form-field">
+              <label for="bill_discount_value">Discount Value</label>
+              <input type="number" id="bill_discount_value" name="bill_discount_value" min="0" step="0.01" value="<?= e($formDiscVal) ?>">
+            </div>
+
+            <?php if ($maxRedeem > 0): ?>
+              <div class="form-field">
+                <label for="redeem_points">Redeem Loyalty Points (Max <?= $maxRedeem ?> pts = <?= e(format_currency($maxRedeem)) ?>)</label>
+                <input type="number" id="redeem_points" name="redeem_points" min="0" max="<?= $maxRedeem ?>" value="<?= e($formRedeem) ?>">
+              </div>
+            <?php else: ?>
+              <input type="hidden" id="redeem_points" name="redeem_points" value="0">
+            <?php endif; ?>
+          </div>
+
+          <!-- Live Calculated Payable Preview -->
+          <div class="checkout-live-strip" id="checkout-live-strip" aria-live="polite">
+            <div><small>Subtotal</small><strong id="co-subtotal"><?= e(format_currency($displaySubtotal)) ?></strong></div>
+            <div><small>Bill Discount</small><strong id="co-bill-disc">&minus;<?= e(format_currency($displayBillDisc)) ?></strong></div>
+            <div><small>Taxable</small><strong id="co-taxable"><?= e(format_currency($displayTaxable)) ?></strong></div>
+            <div><small>CGST + SGST</small><strong id="co-gst"><?= e(format_currency($displayCgst + $displaySgst)) ?></strong></div>
+            <div><small>Round-Off</small><strong id="co-round"><?= ($displayRoundOff >= 0 ? '+' : '') . e(format_currency($displayRoundOff)) ?></strong></div>
+            <div class="is-accent"><small>Net Payable</small><strong id="co-grand"><?= e(format_currency($displayTotal)) ?></strong></div>
+          </div>
+
+          <!-- Split Payment Rows -->
+          <div class="split-payments-box">
+            <div class="card-header" style="margin-block-end: 0.65rem;">
+              <h4 class="invoice-sub-heading" style="margin: 0;">Split Payments (Cash / UPI / Card / Credit)</h4>
+              <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;">
+                <span id="payment-balance-badge" class="badge badge-success">Balanced</span>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-fill-remaining">Fill Remaining</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-add-payment">
+                  <?= icon('plus', 14) ?><span>Add Payment Mode</span>
+                </button>
+              </div>
+            </div>
+
+            <div id="payment-rows" class="payment-rows">
+              <?php foreach ($formPayments as $pIdx => $fp): ?>
+                <div class="payment-row" data-payment-row>
+                  <div class="form-field">
+                    <label>Payment Mode</label>
+                    <select name="payment_mode[]" required>
+                      <?php foreach (allowed_payment_modes() as $modeOpt): ?>
+                        <option value="<?= e($modeOpt) ?>"<?= $fp['mode'] === $modeOpt ? ' selected' : '' ?>><?= e($modeOpt) ?></option>
+                      <?php endforeach; ?>
+                    </select>
+                  </div>
+                  <div class="form-field">
+                    <label>Amount (<?= e($currencySymbol) ?>)</label>
+                    <input type="number" name="payment_amount[]" step="0.01" min="0" value="<?= e($fp['amount']) ?>" data-payment-amount required>
+                  </div>
+                  <div class="form-field">
+                    <label>Reference No. (UTR / Card / Note)</label>
+                    <input type="text" name="payment_ref[]" maxlength="100" value="<?= e($fp['ref']) ?>" placeholder="Optional reference">
+                  </div>
+                  <div class="payment-row-actions">
+                    <button type="button" class="btn btn-sm btn-danger-soft" data-remove-payment aria-label="Remove payment row"<?= count($formPayments) === 1 ? ' hidden' : '' ?>>
+                      <?= icon('trash', 14) ?>
+                    </button>
+                  </div>
+                </div>
+              <?php endforeach; ?>
+            </div>
+          </div>
+
+          <div class="form-actions" style="margin-block-start: 1.1rem;">
+            <button type="submit" name="custadd" value="1" class="btn btn-primary" id="btn-finalize-order">
+              <?= icon('check', 16) ?><span>Complete Order &amp; Award Points</span>
+            </button>
+            <a href="<?= e($pos1Url) ?>?sid=<?= $saleId ?>" class="btn btn-secondary">
+              <?= icon('arrow-left', 16) ?><span>Add More Items</span>
+            </a>
+            <a href="<?= e($pos1Url) ?>?new=1" class="btn btn-ghost">New Sale</a>
+          </div>
+        </form>
+
+        <script>
+          (function () {
+            const items = <?= json_encode($jsItems, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
+            const sym = <?= json_encode($currencySymbol, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
+            const availPts = <?= (int)$availPts ?>;
+            const modes = <?= json_encode(allowed_payment_modes(), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
+
+            const discTypeEl = document.getElementById('bill_discount_type');
+            const discValEl = document.getElementById('bill_discount_value');
+            const redeemEl = document.getElementById('redeem_points');
+            const rowsWrap = document.getElementById('payment-rows');
+            const addBtn = document.getElementById('btn-add-payment');
+            const fillBtn = document.getElementById('btn-fill-remaining');
+            const balBadge = document.getElementById('payment-balance-badge');
+            const form = document.getElementById('pos-checkout-form');
+            if (!rowsWrap || !discTypeEl || !discValEl) return;
+
+            const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+            const fmt = (n) => (n < 0 ? '-' : '') + sym + Math.abs(n).toFixed(2);
+
+            let currentGrand = 0;
+
+            const computeTotals = () => {
+              const subtotal = round2(items.reduce((s, it) => s + Number(it.tot_price || 0), 0));
+              const dType = discTypeEl.value;
+              const dVal = Math.max(0, round2(parseFloat(discValEl.value || '0') || 0));
+              let billDisc = 0;
+              if (dType === 'percent') {
+                billDisc = Math.min(subtotal, round2((subtotal * Math.min(100, dVal)) / 100));
+              } else if (dType === 'amount') {
+                billDisc = Math.min(subtotal, dVal);
+              }
+              const ratio = subtotal > 0 ? (subtotal - billDisc) / subtotal : 1;
+              let taxable = 0, cgst = 0, sgst = 0;
+              for (const it of items) {
+                const eff = round2(Number(it.tot_price || 0) * ratio);
+                const r = Number(it.gst_percent || 0);
+                const t = r > 0 ? round2(eff / (1 + r / 100)) : eff;
+                const g = round2(eff - t);
+                const c = round2(g / 2);
+                const s = round2(g - c);
+                taxable = round2(taxable + t);
+                cgst = round2(cgst + c);
+                sgst = round2(sgst + s);
+              }
+              const afterBill = Math.max(0, round2(subtotal - billDisc));
+              const maxPts = Math.min(availPts, Math.floor(afterBill));
+              if (redeemEl && redeemEl.type === 'number') {
+                redeemEl.max = String(maxPts);
+              }
+              const redeem = Math.min(Math.max(0, parseInt(redeemEl?.value || '0', 10) || 0), maxPts);
+              const netBefore = Math.max(0, round2(afterBill - redeem));
+              const grand = Math.round(netBefore);
+              const roundOff = round2(grand - netBefore);
+
+              currentGrand = grand;
+              document.getElementById('co-subtotal').textContent = fmt(subtotal);
+              document.getElementById('co-bill-disc').textContent = '-' + fmt(billDisc);
+              document.getElementById('co-taxable').textContent = fmt(taxable);
+              document.getElementById('co-gst').textContent = fmt(round2(cgst + sgst));
+              document.getElementById('co-round').textContent = (roundOff >= 0 ? '+' : '') + fmt(roundOff);
+              document.getElementById('co-grand').textContent = fmt(grand);
+
+              // Auto-sync when there is only a single payment row
+              const amtInputs = [...rowsWrap.querySelectorAll('[data-payment-amount]')];
+              if (amtInputs.length === 1) {
+                amtInputs[0].value = grand.toFixed(2);
+              }
+              updatePaymentBalance();
+            };
+
+            const updateRemoveButtons = () => {
+              const rows = rowsWrap.querySelectorAll('[data-payment-row]');
+              rows.forEach((row) => {
+                const btn = row.querySelector('[data-remove-payment]');
+                if (btn) btn.hidden = rows.length <= 1;
+              });
+            };
+
+            const updatePaymentBalance = () => {
+              const amtInputs = [...rowsWrap.querySelectorAll('[data-payment-amount]')];
+              const paid = round2(amtInputs.reduce((s, inp) => s + Math.max(0, parseFloat(inp.value || '0') || 0), 0));
+              const diff = round2(currentGrand - paid);
+              if (!balBadge) return;
+              if (Math.abs(diff) <= 0.001) {
+                balBadge.className = 'badge badge-success';
+                balBadge.textContent = 'Balanced (' + fmt(paid) + ')';
+              } else if (diff > 0) {
+                balBadge.className = 'badge badge-warning';
+                balBadge.textContent = 'Remaining: ' + fmt(diff);
+              } else {
+                balBadge.className = 'badge badge-danger';
+                balBadge.textContent = 'Overpaid by: ' + fmt(Math.abs(diff));
+              }
+            };
+
+            const addPaymentRow = (defaultMode, defaultAmt) => {
+              const row = document.createElement('div');
+              row.className = 'payment-row';
+              row.setAttribute('data-payment-row', '');
+              const optsHtml = modes.map((m) => `<option value="${m}"${m === defaultMode ? ' selected' : ''}>${m}</option>`).join('');
+              row.innerHTML =
+                `<div class="form-field"><label>Payment Mode</label><select name="payment_mode[]" required>${optsHtml}</select></div>` +
+                `<div class="form-field"><label>Amount (${sym})</label><input type="number" name="payment_amount[]" step="0.01" min="0" value="${defaultAmt}" data-payment-amount required></div>` +
+                `<div class="form-field"><label>Reference No. (UTR / Card / Note)</label><input type="text" name="payment_ref[]" maxlength="100" value="" placeholder="Optional reference"></div>` +
+                `<div class="payment-row-actions"><button type="button" class="btn btn-sm btn-danger-soft" data-remove-payment aria-label="Remove payment row">&times;</button></div>`;
+              rowsWrap.appendChild(row);
+              updateRemoveButtons();
+              updatePaymentBalance();
+            };
+
+            rowsWrap.addEventListener('input', (e) => {
+              if (e.target.matches('[data-payment-amount]')) updatePaymentBalance();
+            });
+            rowsWrap.addEventListener('click', (e) => {
+              const btn = e.target.closest('[data-remove-payment]');
+              if (!btn) return;
+              const row = btn.closest('[data-payment-row]');
+              if (row && rowsWrap.querySelectorAll('[data-payment-row]').length > 1) {
+                row.remove();
+                updateRemoveButtons();
+                updatePaymentBalance();
+              }
+            });
+
+            if (addBtn) {
+              addBtn.addEventListener('click', () => {
+                const amtInputs = [...rowsWrap.querySelectorAll('[data-payment-amount]')];
+                const paid = round2(amtInputs.reduce((s, inp) => s + Math.max(0, parseFloat(inp.value || '0') || 0), 0));
+                const rem = Math.max(0, round2(currentGrand - paid));
+                const nextMode = modes[amtInputs.length % modes.length] || 'UPI';
+                addPaymentRow(nextMode, rem.toFixed(2));
+              });
+            }
+
+            if (fillBtn) {
+              fillBtn.addEventListener('click', () => {
+                const amtInputs = [...rowsWrap.querySelectorAll('[data-payment-amount]')];
+                if (amtInputs.length === 0) return;
+                const others = amtInputs.slice(0, -1).reduce((s, inp) => s + Math.max(0, parseFloat(inp.value || '0') || 0), 0);
+                const rem = Math.max(0, round2(currentGrand - others));
+                amtInputs[amtInputs.length - 1].value = rem.toFixed(2);
+                updatePaymentBalance();
+              });
+            }
+
+            discTypeEl.addEventListener('change', computeTotals);
+            discValEl.addEventListener('input', computeTotals);
+            if (redeemEl) redeemEl.addEventListener('input', computeTotals);
+
+            if (form) {
+              form.addEventListener('submit', (e) => {
+                const amtInputs = [...rowsWrap.querySelectorAll('[data-payment-amount]')];
+                const paid = round2(amtInputs.reduce((s, inp) => s + Math.max(0, parseFloat(inp.value || '0') || 0), 0));
+                if (Math.abs(paid - currentGrand) > 0.001) {
+                  e.preventDefault();
+                  updatePaymentBalance();
+                  amtInputs[amtInputs.length - 1]?.focus();
+                }
+              });
+            }
+
+            updateRemoveButtons();
+            computeTotals();
+          })();
+        </script>
+      <?php else: ?>
+        <div class="form-actions no-print">
+          <?php if (!$isFinalized): ?>
+            <a href="<?= e($pos1Url) ?>?sid=<?= $saleId ?>" class="btn btn-secondary">
+              <?= icon('arrow-left', 16) ?><span>Edit Order</span>
+            </a>
+          <?php else: ?>
+            <a href="returns.php" class="btn btn-secondary">
+              <?= icon('repeat', 16) ?><span>Process Return</span>
+            </a>
+          <?php endif; ?>
+          <a href="<?= e($pos1Url) ?>?new=1" class="btn btn-primary">Start New Sale</a>
+        </div>
+      <?php endif; ?>
+
+      <!-- Invoice Footer from Settings -->
+      <?php if (!empty($settings['invoice_footer'])): ?>
+        <div class="invoice-footer-note">
+          <?= e($settings['invoice_footer']) ?>
+        </div>
+      <?php endif; ?>
+    </section>
+    <?php
+}

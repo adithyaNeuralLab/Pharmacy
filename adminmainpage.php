@@ -2,14 +2,25 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_admin();
+ensure_pharmacy_upgrade_schema($conn);
+$settings = get_pharmacy_settings($conn);
+$expiryDays = max(1, (int)($settings['expiry_alert_days'] ?? 180));
 
 // Dashboard KPIs
 $medCount = (int)($conn->query('SELECT COUNT(*) AS c FROM meds')->fetch_assoc()['c'] ?? 0);
 $totalUnits = (int)($conn->query('SELECT COALESCE(SUM(med_qty), 0) AS s FROM meds')->fetch_assoc()['s'] ?? 0);
 $lowStockCount = (int)($conn->query('SELECT COUNT(*) AS c FROM meds WHERE med_qty < min_stock')->fetch_assoc()['c'] ?? 0);
-$expiringCount = (int)($conn->query('SELECT COUNT(*) AS c FROM purchase WHERE exp_date <= DATE_ADD(CURDATE(), INTERVAL 6 MONTH)')->fetch_assoc()['c'] ?? 0);
+$expiringCount = 0;
+$stmtExpCnt = $conn->prepare('SELECT COUNT(*) AS c FROM purchase WHERE exp_date <= DATE_ADD(CURDATE(), INTERVAL ? DAY)');
+if ($stmtExpCnt) {
+    $stmtExpCnt->bind_param('i', $expiryDays);
+    $stmtExpCnt->execute();
+    $expiringCount = (int)($stmtExpCnt->get_result()->fetch_assoc()['c'] ?? 0);
+    $stmtExpCnt->close();
+}
 $totalRevenue = (float)($conn->query('SELECT COALESCE(SUM(total_amt), 0) AS s FROM sales')->fetch_assoc()['s'] ?? 0);
 $customerCount = (int)($conn->query('SELECT COUNT(*) AS c FROM customer')->fetch_assoc()['c'] ?? 0);
 
@@ -115,7 +126,7 @@ render_page_start('Admin Dashboard', 'admin', (string)$_SESSION['user'], 'Overvi
     <div>
       <div class="kpi-label">Expiring Soon</div>
       <div class="kpi-value"><?= $expiringCount ?></div>
-      <div class="kpi-sub">Batches within 6 months</div>
+      <div class="kpi-sub">Batches within <?= (int)$expiryDays ?> days</div>
     </div>
     <span class="kpi-icon is-danger"><?= icon('clock', 22) ?></span>
   </a>

@@ -1,8 +1,8 @@
 # Pharmacia — Pharmacy Management System (PHP & MySQL)
 
-**Current Version:** `v2.0.1`
+**Current Version:** `v2.1.0`
 
-A modern, responsive **Pharmacy & Drug Database Management System (DBMS)** built with **PHP**, **MySQL**, **HTML5**, **CSS3**, and **Vanilla JavaScript**. It provides role-based portals for **Administrators** and **Pharmacists** covering batch-wise FEFO inventory, barcode scanning, automatic reorder suggestions, supplier purchase orders, digital prescriptions, drug interaction checks, returns/refunds, customer loyalty rewards, and financial/expiry analytics.
+A modern, responsive **Pharmacy & Drug Database Management System (DBMS)** built with **PHP**, **MySQL**, **HTML5**, **CSS3**, and **Vanilla JavaScript**. It provides role-based portals for **Administrators** and **Pharmacists** covering pharmacy configuration & branding, Indian GST tax-inclusive billing (HSN, CGST/SGST split, bill discounts, round-off), split multi-mode payments, GSTR-1 reporting, batch-wise FEFO inventory, barcode scanning, automatic reorder suggestions, supplier purchase orders, digital prescriptions, drug interaction checks, returns/refunds, customer loyalty rewards, and financial/expiry analytics.
 
 ---
 
@@ -11,6 +11,9 @@ A modern, responsive **Pharmacy & Drug Database Management System (DBMS)** built
 ### Clinical, Supply & POS Capabilities
 | Module | Pages | Functionality |
 | :--- | :--- | :--- |
+| **Pharmacy Settings & Branding** | `settings.php`, `logo-file.php` | Admin-only configuration for pharmacy name, address, phone, GSTIN, Drug Licence numbers (Form 20/21), currency symbol, invoice footer, low-stock & expiry-alert thresholds, and MIME/magic-byte validated logo upload. |
+| **GST Tax Billing & Split Payments** | `pos1.php`, `pos2.php`, `pharm-pos1.php`, `pharm-pos2.php`, `includes/pos_invoice.php` | HSN codes, MRP & tax-inclusive GST (`0%`/`5%`/`12%`/`18%`/`28%`) with intra-state CGST + SGST split, bill-level discounts (% or flat), round-off, split payments (`Cash` / `UPI` / `Card` / `Credit` + reference no.), per-rate GST summary, and amount in words on printable tax invoices. |
+| **GST Summary Report (GSTR-1)** | `gstreport.php` | Admin-only date-range GSTR-1 tax-slab summary, HSN-wise summary, payment mode collections, invoice GST register, and formula-safe CSV export. |
 | **Batch-wise Inventory & FEFO** | `batches.php`, `purchase-add.php` | Track batch numbers, manufacturing/expiry dates, batch quantities, and dispense automatically by **First Expiry, First Out (FEFO)** (`exp_date > CURDATE()`). |
 | **Barcode Scanning** | `pos1.php`, `pharm-pos1.php`, `inventory-*.php` | Supports USB keyboard-wedge scanners, live camera scanning via `BarcodeDetector` (`getUserMedia`), and 1-click EAN-13 barcode generation. |
 | **Automatic Reorder Suggestions** | `reorder-suggestions.php` | Flags medicines at or below `min_stock`, calculates suggested order quantities from `reorder_qty` & latest supplier cost, and generates Draft POs in one click. |
@@ -24,7 +27,8 @@ A modern, responsive **Pharmacy & Drug Database Management System (DBMS)** built
 - **Administrator Portal (`mainpage.php` -> `adminmainpage.php`)**
   - Live KPI dashboard: total medicines, stock units, total sales revenue, low-stock count (`< min_stock`), expiring batches (`<= 6 months`), 7-day sales revenue chart, and stock-by-category breakdown.
   - Full CRUD for **Medicines**, **Suppliers**, **Stock Purchases**, **Employees** (with optional Pharmacist portal login creation), and **Customers** (with loyalty tier badges).
-  - **Analytics & Reports**: Low-stock report (`CALL STOCK()`), 6-month expiry report (`CALL EXPIRY()`), date-range Transaction & Profit report (`P_AMT`, `S_AMT`), and 1-click **CSV Export**.
+  - **Analytics & Reports**: Low-stock report (`CALL STOCK()`), configurable expiry report (`expiry_alert_days` / `CALL EXPIRY()`), date-range Transaction & Profit report (`P_AMT`, `S_AMT`), **GST Summary Report** (`gstreport.php`, GSTR-1 style by tax rate & HSN), and 1-click formula-safe **CSV Export**.
+  - **System Configuration**: Admin-only **Pharmacy Settings** (`settings.php`) for store header, GSTIN, DL No. 20/21, logo upload, invoice footer, currency symbol, and alert thresholds.
 - **Pharmacist Portal (`mainpage1.php` -> `pharmmainpage.php`)**
   - Counter dashboard with stock snapshot, recent invoices, and personal sales totals.
   - Fast **Inventory Lookup** (`CALL SEARCH_INVENTORY()`) and **Batches & FEFO** lookup with barcode scanning and status filter chips.
@@ -58,10 +62,11 @@ PHARMACY/
 ├── database/
 │   └── pharmacy.sql          # Full MySQL schema, triggers, stored procedures, functions & seed data
 ├── includes/
-│   ├── auth.php              # Session/cookie security, headers, rate limiter, CSRF tokens, password & formatting helpers
+│   ├── auth.php              # Session/cookie security, headers, rate limiter, CSRF tokens, currency & CSV sanitization helpers
 │   ├── icons.php             # Inline SVG icon helper
 │   ├── layout.php            # Shared page shell, sectioned sidebar navigation, topbar
-│   ├── pharmacy_helpers.php  # FEFO allocation/restoration, interaction checks, loyalty tiers, validated Rx uploads
+│   ├── pharmacy_helpers.php  # Settings, idempotent schema migrations, GST math, split payments, FEFO, interactions, loyalty, uploads
+│   ├── pos_invoice.php       # Shared transactional POS checkout processor & printable GST tax invoice renderer
 │   └── footer.php            # Shared footer, delete confirmation & camera barcode scanner <dialog>s
 ├── installer/
 │   ├── Pharmacia-Setup.exe   # Standalone Windows GUI/CLI installer (embeds app + launcher)
@@ -73,9 +78,13 @@ PHARMACY/
 │   └── run_tests.py          # Automated PHP lint, security & end-to-end integration test suite
 ├── uploads/
 │   ├── .htaccess             # Blocks direct web access & script execution
+│   ├── logos/                # Uploaded pharmacy logos (protected by .htaccess, served via logo-file.php)
 │   └── prescriptions/        # Uploaded digital prescriptions (protected by .htaccess, served via prescription-file.php)
 ├── config.php                # MySQL connection (supports .env, env vars, or XAMPP defaults)
 ├── router.php                # Security router for standalone PHP built-in server
+├── settings.php              # Admin-only Pharmacy Settings & logo upload page
+├── logo-file.php             # Authenticated, path-traversal-safe pharmacy logo streamer
+├── gstreport.php             # Admin-only GSTR-1 GST Summary Report & CSV export
 ├── prescription-file.php     # Authenticated, path-traversal-safe prescription file streamer
 ├── index.php                 # Entry redirect to login/dashboard
 ├── mainpage.php              # Admin login portal
@@ -111,16 +120,16 @@ PHARMACY/
 
 ## Database Objects (`database/pharmacy.sql`)
 
-- **Tables**: `employee`, `admin`, `emplogin`, `meds`, `med_batches`, `suppliers`, `purchase`, `purchase_orders`, `purchase_order_items`, `customer`, `prescriptions`, `sales`, `sales_items`, `drug_interactions`, `returns`, `loyalty_transactions`
+- **Tables**: `settings`, `employee`, `admin`, `emplogin`, `meds` (with `hsn_code`, `gst_percent`, `mrp`), `med_batches`, `suppliers`, `purchase`, `purchase_orders`, `purchase_order_items`, `customer`, `prescriptions`, `sales` (with GST, bill discount & round-off fields), `sales_items` (with per-line HSN, MRP, taxable, CGST & SGST), `sales_payments` (split payments), `drug_interactions`, `returns`, `loyalty_transactions`
 - **Triggers**:
   - `trg_sales_before_insert`: Auto-populates `s_date`, `s_time`, and default `total_amt`
   - `trg_purchase_after_insert` / `update` / `delete`: Keeps `meds.med_qty` synchronized with incoming stock batches
-  - `trg_sales_items_after_insert` / `update` / `delete`: Deducts/restores `meds.med_qty` and recalculates `sales.total_amt`
+  - `trg_sales_items_after_insert` / `update` / `delete`: Deducts/restores `meds.med_qty` and keeps Draft `sales` totals synchronized (preserving finalized invoice immutability)
 - **Stored Procedures & Functions**:
-  - `TOTAL_AMT(sid, OUT total)` — Computes and saves an invoice total (accounting for loyalty discounts)
+  - `TOTAL_AMT(sid, OUT total)` — Consistently computes per-line GST (CGST + SGST), bill discount (% or flat), loyalty discount, and round-off while keeping finalized invoices immutable
   - `STOCK()` — Lists medicines with `med_qty < min_stock`
-  - `EXPIRY()` — Lists purchase batches expiring within 6 months
-  - `SEARCH_INVENTORY(query_str)` — Searches medicines by ID, name, category, rack, barcode, or composition
+  - `EXPIRY()` — Lists purchase batches expiring within the configured `expiry_alert_days` window (default 180 days)
+  - `SEARCH_INVENTORY(query_str)` — Searches medicines by ID, name, category, rack, barcode, HSN code, or composition
   - `P_AMT(start_date, end_date)` & `S_AMT(start_date, end_date)` — Computes total purchase cost and sales revenue in a date range
 
 ---
@@ -146,7 +155,7 @@ Silent CLI installation & rebuild instructions are documented in [`installer/REA
 3. **Import the database**:
    - Open **phpMyAdmin** (`http://localhost/phpmyadmin`).
    - Click **Import**, select `database/pharmacy.sql`, and run it (creates the `pharmacy` database, tables, triggers, routines, and sample seed data).
-   - *Note*: If upgrading from an older version, re-import `database/pharmacy.sql` (or let `ensure_sales_status_column()` auto-migrate `sales.status`, and legacy plaintext passwords auto-upgrade to bcrypt on first login).
+   - *Note*: If upgrading from an older version, re-import `database/pharmacy.sql` — or let Pharmacia's built-in idempotent migrations (`ensure_pharmacy_upgrade_schema()`) automatically add `settings`, `sales_payments`, `meds` HSN/GST/MRP columns, `sales`/`sales_items` GST & round-off columns, and upgrade `TOTAL_AMT` on first load (while legacy plaintext passwords auto-upgrade to bcrypt on first login).
 4. **Configure connection (optional)**:
    - Default `config.php` connects to `127.0.0.1`, user `root`, empty password `""`, database `pharmacy`.
    - Override via `.env`, environment variables (`DB_HOST`, `DB_USER`, `DB_PASS`, `DB_NAME`, `DB_PORT`), or edit `config.php`.
@@ -163,7 +172,7 @@ Run the automated PHP lint, security, and end-to-end integration test suite in [
 python tests/run_tests.py
 ```
 
-The test suite verifies PHP syntax across all 58 PHP files, security headers & cookie flags, router blocking of sensitive files, CSRF enforcement (login, logout, and mutations), login rate limiting, bcrypt & legacy password migration, prescription upload MIME/magic-byte validation & authenticated download, XSS escaping, SQL injection resistance, FEFO batch allocation, loyalty earn/redeem, finalized-invoice immutability, Purchase Order locking, and Pharmacist RBAC/IDOR isolation.
+The test suite verifies PHP syntax across all PHP files, security headers & cookie flags, router blocking of sensitive files, CSRF enforcement (login, logout, and mutations), login rate limiting, bcrypt & legacy password migration, prescription & logo upload MIME/magic-byte validation & authenticated streaming, admin-only RBAC on Pharmacy Settings & GST Summary Report, tax-inclusive GST math (`5%`, `12%`, `18%`), bill discounts & round-off, split payment total enforcement, GSTR-1 CSV formula-safe export, XSS escaping, SQL injection resistance, FEFO batch allocation, loyalty earn/redeem, finalized-invoice immutability, Purchase Order locking, and Pharmacist RBAC/IDOR isolation.
 
 ---
 
@@ -189,11 +198,13 @@ Sample seeded barcodes for testing POS / Inventory scanning: `8901010001015` (Pa
 | Branch | `release/v1.1.0` | v1.1.0 release preparation branch |
 | Branch | `release/v2.0.0` | v2.0.0 release preparation branch |
 | Branch | `release/v2.0.1` | v2.0.1 security, E2E test suite & Windows installer release branch |
+| Branch | `release/v2.1.0` | v2.1.0 Pharmacy Settings, GST billing, split payments & GSTR-1 report release branch |
 | Tag | `v0.1.0` | Initial repository setup (`LICENSE`) |
 | Tag | `v1.0.0` | Modernized UI, security, SQL schema & baseline |
 | Tag | `v1.1.0` | Simplified navigation, POS/dashboard upgrades, pharmacist sales history & CSV export |
 | Tag | `v2.0.0` | Batch/FEFO inventory, barcode scanning, auto reorder & POs, digital Rx, returns/refunds, drug interactions & loyalty system |
 | Tag | `v2.0.1` | Security hardening (bcrypt, rate limiting, RBAC/IDOR, secure Rx streaming), E2E test suite & standalone Windows `.exe` installer |
+| Tag | `v2.1.0` | Pharmacy Settings & logo upload, HSN/MRP/GST tax-inclusive POS billing (CGST+SGST, bill discount, round-off), split payments & GSTR-1 summary report |
 
 ---
 

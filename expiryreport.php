@@ -2,18 +2,28 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_admin();
+ensure_pharmacy_upgrade_schema($conn);
+$settings = get_pharmacy_settings($conn);
+$expiryDays = max(1, (int)($settings['expiry_alert_days'] ?? 180));
 
 $rows = [];
-$res = $conn->query('CALL `EXPIRY`()');
-if ($res) {
+$stmtExp = $conn->prepare(
+    'SELECT p_id, sup_id, med_id, p_qty, p_cost, pur_date, mfg_date, exp_date
+     FROM purchase
+     WHERE exp_date <= DATE_ADD(CURDATE(), INTERVAL ? DAY)
+     ORDER BY exp_date ASC'
+);
+if ($stmtExp) {
+    $stmtExp->bind_param('i', $expiryDays);
+    $stmtExp->execute();
+    $res = $stmtExp->get_result();
     while ($r = $res->fetch_assoc()) {
         $rows[] = $r;
     }
-    $res->free();
-    while ($conn->more_results() && $conn->next_result()) {
-    }
+    $stmtExp->close();
 }
 
 // Look up names cleanly in maps
@@ -31,7 +41,7 @@ if ($sRes = $conn->query('SELECT sup_id, sup_name FROM suppliers')) {
 }
 
 $headerBtn = '<button type="button" class="btn btn-secondary btn-sm no-print" data-print-page>' . icon('printer', 16) . '<span>Print Report</span></button>';
-render_page_start('Expiring Stock Report', 'admin', (string)$_SESSION['user'], 'Stock batches expired or expiring within the next 6 months', $headerBtn);
+render_page_start('Expiring Stock Report', 'admin', (string)$_SESSION['user'], 'Stock batches expired or expiring within the next ' . $expiryDays . ' days', $headerBtn);
 ?>
 
 <section class="card">

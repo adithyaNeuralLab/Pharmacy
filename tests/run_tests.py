@@ -66,10 +66,16 @@ def run_static_checks(php_exe: str) -> None:
     sql_text = (ROOT / "database" / "pharmacy.sql").read_text(encoding="utf-8")
     assert "$2y$" in sql_text, "Expected bcrypt hashes in database/pharmacy.sql"
     assert "'admin123'" not in sql_text and "'pharma123'" not in sql_text, "Plaintext seed passwords still in pharmacy.sql!"
+    assert "CREATE TABLE `settings`" in sql_text, "Missing settings table in pharmacy.sql"
+    assert "CREATE TABLE `sales_payments`" in sql_text, "Missing sales_payments table in pharmacy.sql"
+    assert "`hsn_code`" in sql_text and "`gst_percent`" in sql_text and "`mrp`" in sql_text, "Missing GST/HSN/MRP columns in pharmacy.sql"
     assert (ROOT / "uploads" / ".htaccess").is_file(), "Missing uploads/.htaccess"
     assert (ROOT / "uploads" / "prescriptions" / ".htaccess").is_file(), "Missing uploads/prescriptions/.htaccess"
+    assert (ROOT / "uploads" / "logos" / ".htaccess").is_file(), "Missing uploads/logos/.htaccess"
     js_text = (ROOT / "assets" / "js" / "app.js").read_text(encoding="utf-8")
     assert "/^[=+\\-@\\t\\r]/" in js_text, "Missing CSV formula injection sanitization in app.js"
+    auth_text = (ROOT / "includes" / "auth.php").read_text(encoding="utf-8")
+    assert "function csv_safe_cell" in auth_text, "Missing server-side csv_safe_cell helper in includes/auth.php"
     print(f"      Passed ({len(php_files)} PHP files linted, static security checks OK).")
 
 
@@ -83,7 +89,7 @@ def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
     # ------------------------------------------------------------------
     print("[2/5] Testing security headers, router blocks & access controls...")
     anon = requests.Session()
-    for blocked in ["/.env", "/database/pharmacy.sql", "/uploads/prescriptions/.gitkeep", "/includes/auth.php", "/router.php"]:
+    for blocked in ["/.env", "/database/pharmacy.sql", "/uploads/prescriptions/.gitkeep", "/uploads/logos/.gitkeep", "/includes/auth.php", "/router.php"]:
         r = anon.get(base_url + blocked, allow_redirects=False)
         assert r.status_code == 403, f"Expected 403 for {blocked}, got {r.status_code}"
 
@@ -101,7 +107,8 @@ def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
         "/loyalty.php", "/purchase-orders.php", "/po-view.php?id=1",
         "/reorder-suggestions.php", "/inventory-view.php", "/employee-view.php",
         "/customer-view.php", "/supplier-view.php", "/sales-view.php",
-        "/salesreport.php", "/stockreport.php", "/expiryreport.php",
+        "/salesreport.php", "/gstreport.php", "/settings.php", "/logo-file.php",
+        "/stockreport.php", "/expiryreport.php",
     ]
     for path in protected:
         r = anon.get(base_url + path, allow_redirects=False)
@@ -336,6 +343,177 @@ def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
     assert "valid start and end dates" in r_bad_date.text
 
     # ------------------------------------------------------------------
+    # 4b. Pharmacy Settings (Admin CRUD + Logo Validation), GST Math (5/12/18%),
+    #     Bill Discount + Round-Off, Split Payments & GST Summary Report
+    # ------------------------------------------------------------------
+    print("[4b/6] Testing Pharmacy Settings, GST math (5/12/18%), split payments & GSTR-1 report...")
+    p_set = admin.get(base_url + "/settings.php")
+    assert p_set.status_code == 200 and "Pharmacy Settings" in p_set.text
+
+    # Reject invalid GSTIN
+    r_bad_gstin = admin.post(base_url + "/settings.php", data={
+        "csrf_token": extract_csrf(p_set.text),
+        "pharmacy_name": "Pharmacia Care Center",
+        "pharmacy_address": "101 Health Ave, Mangalore",
+        "pharmacy_phone": "+91 90000 11111",
+        "gstin": "INVALID-GSTIN",
+        "dl_no_20": "KA-20-99001",
+        "dl_no_21": "KA-21-99002",
+        "invoice_footer": "Thank you for visiting Pharmacia Care Center!",
+        "currency_symbol": "₹",
+        "low_stock_threshold": "40",
+        "expiry_alert_days": "120",
+        "save_settings": "1",
+    })
+    assert "Invalid GSTIN format" in r_bad_gstin.text, "Invalid GSTIN was not rejected!"
+
+    # Reject fake PHP-in-PNG logo upload
+    p_set = admin.get(base_url + "/settings.php")
+    r_bad_logo = admin.post(
+        base_url + "/settings.php",
+        data={
+            "csrf_token": extract_csrf(p_set.text),
+            "pharmacy_name": "Pharmacia Care Center",
+            "pharmacy_address": "101 Health Ave, Mangalore",
+            "pharmacy_phone": "+91 90000 11111",
+            "gstin": "29AABCP1234F1Z5",
+            "dl_no_20": "KA-20-99001",
+            "dl_no_21": "KA-21-99002",
+            "invoice_footer": "Thank you for visiting Pharmacia Care Center!",
+            "currency_symbol": "₹",
+            "low_stock_threshold": "40",
+            "expiry_alert_days": "120",
+            "save_settings": "1",
+        },
+        files={"pharmacy_logo": ("evil.png", b"<?php echo 'hack'; ?>", "image/png")},
+    )
+    assert "does not match" in r_bad_logo.text or "invalid" in r_bad_logo.text.lower(), "Fake logo upload was not rejected!"
+
+    # Save valid settings + valid PNG logo
+    p_set = admin.get(base_url + "/settings.php")
+    r_save_set = admin.post(
+        base_url + "/settings.php",
+        data={
+            "csrf_token": extract_csrf(p_set.text),
+            "pharmacy_name": "Pharmacia Care Center",
+            "pharmacy_address": "101 Health Ave, Mangalore",
+            "pharmacy_phone": "+91 90000 11111",
+            "gstin": "29AABCP1234F1Z5",
+            "dl_no_20": "KA-20-99001",
+            "dl_no_21": "KA-21-99002",
+            "invoice_footer": "Thank you for visiting Pharmacia Care Center!",
+            "currency_symbol": "₹",
+            "low_stock_threshold": "40",
+            "expiry_alert_days": "120",
+            "save_settings": "1",
+        },
+        files={"pharmacy_logo": ("logo.png", make_minimal_png(), "image/png")},
+    )
+    assert "saved successfully" in r_save_set.text
+    r_logo_auth = admin.get(base_url + "/logo-file.php")
+    assert r_logo_auth.status_code == 200 and r_logo_auth.headers.get("Content-Type") == "image/png"
+    assert r_logo_auth.headers.get("X-Content-Type-Options") == "nosniff"
+
+    # Add 3 medicines at 5%, 12%, and 18% GST with exact tax-inclusive MRP prices
+    gst_test_meds = [
+        ("905", "GST5 Med", "8909990009059", "105.00", "105.00", "30049005", "5"),
+        ("912", "GST12 Med", "8909990009127", "112.00", "112.00", "30049012", "12"),
+        ("918", "GST18 Med", "8909990009189", "118.00", "118.00", "30049018", "18"),
+    ]
+    for mid, mname, mbar, msp, mmrp, mhsn, mgst in gst_test_meds:
+        p_inv = admin.get(base_url + "/inventory-add.php")
+        r_inv = admin.post(base_url + "/inventory-add.php", data={
+            "csrf_token": extract_csrf(p_inv.text),
+            "medid": mid, "medname": mname, "barcode": mbar, "cat": "Tablet",
+            "qty": "50", "sp": msp, "mrp": mmrp, "hsn_code": mhsn, "gst_percent": mgst,
+            "loc": "Rack G-1", "min_stock": "10", "reorder_qty": "25",
+            "composition": f"Test {mgst}%", "contraindications": "", "add": "1",
+        })
+        assert r_inv.status_code == 200 and mname in r_inv.text
+
+    # Create a POS sale with all three GST slabs (5%, 12%, 18%)
+    p_pos = admin.get(base_url + "/pos1.php?new=1")
+    admin.post(base_url + "/pos1.php", data={"csrf_token": extract_csrf(p_pos.text), "cid": "402", "custadd": "1"})
+    gst_sid = sql_scalar("SELECT MAX(sale_id) FROM sales")
+    for mid in ("905", "912", "918"):
+        p_pos = admin.get(base_url + f"/pos1.php?sid={gst_sid}")
+        admin.post(base_url + f"/pos1.php?sid={gst_sid}", data={
+            "csrf_token": extract_csrf(p_pos.text), "sid": gst_sid,
+            "medid": mid, "med": mid, "mcqty": "1", "add": "1",
+        })
+
+    # Verify exact per-line tax-inclusive GST math (5%, 12%, 18%)
+    # 5%:  105.00 -> taxable 100.00, cgst 2.50, sgst 2.50
+    # 12%: 112.00 -> taxable 100.00, cgst 6.00, sgst 6.00
+    # 18%: 118.00 -> taxable 100.00, cgst 9.00, sgst 9.00
+    assert sql_scalar(f"SELECT CONCAT(taxable_amt,'|',cgst_amt,'|',sgst_amt) FROM sales_items WHERE sale_id={gst_sid} AND med_id=905") == "100.00|2.50|2.50"
+    assert sql_scalar(f"SELECT CONCAT(taxable_amt,'|',cgst_amt,'|',sgst_amt) FROM sales_items WHERE sale_id={gst_sid} AND med_id=912") == "100.00|6.00|6.00"
+    assert sql_scalar(f"SELECT CONCAT(taxable_amt,'|',cgst_amt,'|',sgst_amt) FROM sales_items WHERE sale_id={gst_sid} AND med_id=918") == "100.00|9.00|9.00"
+    assert sql_scalar(f"SELECT CONCAT(subtotal_amt,'|',taxable_amt,'|',cgst_amt,'|',sgst_amt,'|',total_amt) FROM sales WHERE sale_id={gst_sid}") == "335.00|300.00|17.50|17.50|335.00"
+
+    # Split payment mismatch must be rejected and invoice must stay Draft
+    p_gst2 = admin.get(base_url + f"/pos2.php?sid={gst_sid}")
+    r_mismatch = admin.post(base_url + f"/pos2.php?sid={gst_sid}", data={
+        "csrf_token": extract_csrf(p_gst2.text),
+        "bill_discount_type": "amount",
+        "bill_discount_value": "4.40",
+        "redeem_points": "0",
+        "payment_mode[]": ["Cash", "UPI"],
+        "payment_amount[]": ["100.00", "100.00"],
+        "payment_ref[]": ["", "UTR-MISMATCH"],
+        "custadd": "1",
+    })
+    assert "must exactly equal the invoice total" in r_mismatch.text, "Mismatched split payment was not rejected!"
+    assert sql_scalar(f"SELECT status FROM sales WHERE sale_id={gst_sid}") == "Draft"
+
+    # Finalize with bill discount ₹4.40 -> net before round 330.60 -> round-off +0.40 -> grand total 331.00
+    # Split payments: Cash 131.00 + UPI 150.00 + Card 50.00 == 331.00
+    r_split_ok = admin.post(base_url + f"/pos2.php?sid={gst_sid}", data={
+        "csrf_token": extract_csrf(r_mismatch.text),
+        "bill_discount_type": "amount",
+        "bill_discount_value": "4.40",
+        "redeem_points": "0",
+        "payment_mode[]": ["Cash", "UPI", "Card"],
+        "payment_amount[]": ["131.00", "150.00", "50.00"],
+        "payment_ref[]": ["", "UTR-TEST-99", "VISA-4242"],
+        "custadd": "1",
+    })
+    assert "finalized!" in r_split_ok.text
+    assert sql_scalar(f"SELECT status FROM sales WHERE sale_id={gst_sid}") == "Finalized"
+    assert sql_scalar(f"SELECT CONCAT(bill_discount_amt,'|',round_off,'|',total_amt) FROM sales WHERE sale_id={gst_sid}") == "4.40|0.40|331.00"
+    assert sql_scalar(f"SELECT FORMAT(SUM(amount), 2) FROM sales_payments WHERE sale_id={gst_sid}") == "331.00"
+    assert sql_scalar(f"SELECT COUNT(*) FROM sales_payments WHERE sale_id={gst_sid}") == "3"
+
+    # Verify printable invoice renders settings header, GSTIN, DL numbers, HSN, GST summary, payments & amount in words
+    for expected_text in [
+        "Pharmacia Care Center", "29AABCP1234F1Z5", "KA-20-99001", "KA-21-99002",
+        "30049005", "30049012", "30049018", "GST Summary by Tax Rate",
+        "UTR-TEST-99", "VISA-4242", "Rupees Three Hundred Thirty One Only",
+    ]:
+        assert expected_text in r_split_ok.text, f"Missing '{expected_text}' in finalized GST tax invoice!"
+
+    # Finalized invoice immutability check on pos2.php
+    r_refin = admin.post(base_url + f"/pos2.php?sid={gst_sid}", data={
+        "csrf_token": extract_csrf(r_split_ok.text),
+        "bill_discount_type": "percent", "bill_discount_value": "50",
+        "redeem_points": "0", "payment_mode[]": ["Cash"], "payment_amount[]": ["100.00"], "payment_ref[]": [""],
+        "custadd": "1",
+    })
+    assert "already finalized and immutable" in r_refin.text
+    assert sql_scalar(f"SELECT total_amt FROM sales WHERE sale_id={gst_sid}") == "331.00"
+
+    # GST Summary Report & CSV export
+    today_iso = time.strftime("%Y-%m-%d")
+    r_gst_rep = admin.get(base_url + f"/gstreport.php?start={today_iso}&end={today_iso}")
+    assert r_gst_rep.status_code == 200 and "GSTR-1 Style Summary by Tax Rate" in r_gst_rep.text
+    assert "30049005" in r_gst_rep.text and "30049012" in r_gst_rep.text and "30049018" in r_gst_rep.text
+    r_gst_csv = admin.get(base_url + f"/gstreport.php?export=csv&start={today_iso}&end={today_iso}")
+    assert r_gst_csv.status_code == 200 and "text/csv" in r_gst_csv.headers.get("Content-Type", "")
+    assert "GSTR-1 SUMMARY BY TAX RATE" in r_gst_csv.text and "29AABCP1234F1Z5" in r_gst_csv.text
+    r_gst_bad = admin.post(base_url + "/gstreport.php", data={"start": "invalid", "end": today_iso, "submit": "1"})
+    assert "valid start and end dates" in r_gst_bad.text
+
+    # ------------------------------------------------------------------
     # 5. Pharmacist RBAC & IDOR Protection
     # ------------------------------------------------------------------
     print("[5/5] Testing Pharmacist RBAC, IDOR isolation & reports...")
@@ -344,10 +522,15 @@ def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
     r = ph.post(base_url + "/mainpage1.php", data={"csrf_token": extract_csrf(p.text), "uname": "pharmacist", "pwd": "pharma123", "submit": "1"})
     assert "Pharmacist Dashboard" in r.text
 
-    # Pharmacist blocked from Admin pages
-    for admin_only in ["/adminmainpage.php", "/employee-view.php", "/purchase-orders.php", "/salesreport.php", "/pos1.php", "/inventory-add.php"]:
+    # Pharmacist blocked from Admin pages (including Settings & GST Report)
+    for admin_only in ["/adminmainpage.php", "/employee-view.php", "/purchase-orders.php", "/salesreport.php", "/gstreport.php", "/settings.php", "/pos1.php", "/inventory-add.php"]:
         ra = ph.get(base_url + admin_only, allow_redirects=False)
         assert ra.status_code in (302, 303), f"Pharmacist accessed admin-only {admin_only}!"
+
+    # Pharmacist POST to settings.php must also be blocked
+    ra_post_set = ph.post(base_url + "/settings.php", data={"pharmacy_name": "Hacked", "save_settings": "1"}, allow_redirects=False)
+    assert ra_post_set.status_code in (302, 303), "Pharmacist was able to POST to settings.php!"
+    assert sql_scalar("SELECT setting_value FROM settings WHERE setting_key='pharmacy_name'") == "Pharmacia Care Center"
 
     # Pharmacist cannot tamper with Admin's sale_id
     p_ph = ph.get(base_url + "/pharm-pos1.php?new=1")

@@ -2,8 +2,11 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_admin();
+ensure_pharmacy_upgrade_schema($conn);
+get_pharmacy_settings($conn);
 
 $error = '';
 $id = (int)($_GET['id'] ?? $_POST['medid'] ?? 0);
@@ -19,7 +22,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
         $name = trim($_POST['medname'] ?? '');
         $qty = (int)($_POST['qty'] ?? 0);
         $cat = trim($_POST['cat'] ?? '');
-        $price = (float)($_POST['sp'] ?? 0);
+        $price = round((float)($_POST['sp'] ?? 0), 2);
+        $mrpRaw = trim($_POST['mrp'] ?? '');
+        $mrp = $mrpRaw !== '' ? round((float)$mrpRaw, 2) : $price;
+        $hsnCode = mb_substr(trim($_POST['hsn_code'] ?? ''), 0, 20);
+        $gstRaw = (float)($_POST['gst_percent'] ?? 12);
+        $gstValid = in_array(round($gstRaw, 2), allowed_gst_rates(), true);
+        $gstPercent = normalize_gst_rate($gstRaw);
         $loc = trim($_POST['loc'] ?? '');
         $barcode = trim($_POST['barcode'] ?? '');
         $minStock = max(0, (int)($_POST['min_stock'] ?? 50));
@@ -31,21 +40,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
         $barcodeParam = $barcode !== '' ? $barcode : null;
         $contraParam = $contraindications !== '' ? $contraindications : null;
 
-        if ($name === '' || $qty < 0 || $cat === '' || $price < 0 || $loc === '') {
+        if ($name === '' || $qty < 0 || $cat === '' || $price < 0 || $mrp < 0 || $loc === '') {
             $error = 'All required fields must be valid and numeric values cannot be negative.';
+        } elseif (!$gstValid) {
+            $error = 'GST rate must be one of 0%, 5%, 12%, 18%, or 28%.';
+        } elseif ($mrp < $price) {
+            $error = 'MRP cannot be lower than the unit selling price.';
         } else {
             $stmt = $conn->prepare(
                 'UPDATE meds
-                 SET med_name = ?, med_qty = ?, category = ?, med_price = ?, location_rack = ?,
+                 SET med_name = ?, med_qty = ?, category = ?, med_price = ?, mrp = ?, hsn_code = ?, gst_percent = ?, location_rack = ?,
                      barcode = ?, min_stock = ?, reorder_qty = ?, composition = ?, contraindications = ?, requires_rx = ?
                  WHERE med_id = ?'
             );
             $stmt->bind_param(
-                'sisdssiissii',
+                'sisddsdssiissii',
                 $name,
                 $qty,
                 $cat,
                 $price,
+                $mrp,
+                $hsnCode,
+                $gstPercent,
                 $loc,
                 $barcodeParam,
                 $minStock,
@@ -68,7 +84,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
 }
 
 $stmt = $conn->prepare(
-    'SELECT med_id, med_name, med_qty, category, med_price, location_rack, barcode, min_stock, reorder_qty, composition, contraindications, requires_rx
+    'SELECT med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, min_stock, reorder_qty, composition, contraindications, requires_rx
      FROM meds WHERE med_id = ? LIMIT 1'
 );
 $stmt->bind_param('i', $id);
@@ -137,8 +153,33 @@ render_page_start('Update Medicine', 'admin', (string)$_SESSION['user'], 'Edit m
       </div>
 
       <div class="form-field">
-        <label for="sp">Unit Price (₹) <span class="req" aria-hidden="true">*</span></label>
+        <label for="sp">Selling Price / Tax-Incl. (<?= e(get_currency_symbol()) ?>) <span class="req" aria-hidden="true">*</span></label>
         <input type="number" id="sp" name="sp" step="0.01" min="0" value="<?= e($_POST['sp'] ?? $med['med_price']) ?>" required>
+      </div>
+
+      <div class="form-field">
+        <label for="mrp">MRP (<?= e(get_currency_symbol()) ?>)</label>
+        <input type="number" id="mrp" name="mrp" step="0.01" min="0" value="<?= e($_POST['mrp'] ?? ((float)$med['mrp'] > 0 ? $med['mrp'] : $med['med_price'])) ?>">
+        <span class="field-hint">Maximum Retail Price (tax-inclusive).</span>
+      </div>
+
+      <div class="form-field">
+        <label for="hsn_code">HSN Code</label>
+        <input type="text" id="hsn_code" name="hsn_code" maxlength="20" value="<?= e($_POST['hsn_code'] ?? ($med['hsn_code'] ?? '')) ?>" placeholder="e.g., 30049099">
+      </div>
+
+      <div class="form-field">
+        <label for="gst_percent">GST Rate (%) <span class="req" aria-hidden="true">*</span></label>
+        <?php $currentGst = (float)($_POST['gst_percent'] ?? ($med['gst_percent'] ?? 12)); ?>
+        <select id="gst_percent" name="gst_percent" required>
+          <?php foreach (allowed_gst_rates() as $rate):
+            $rateInt = (string)(int)$rate;
+          ?>
+            <option value="<?= e($rateInt) ?>"<?= abs($currentGst - $rate) < 0.001 ? ' selected' : '' ?>>
+              <?= e($rateInt) ?>% (CGST <?= e(rtrim(rtrim(number_format($rate / 2, 2), '0'), '.')) ?>% + SGST <?= e(rtrim(rtrim(number_format($rate / 2, 2), '0'), '.')) ?>%)
+            </option>
+          <?php endforeach; ?>
+        </select>
       </div>
 
       <div class="form-field">

@@ -2,8 +2,12 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_admin();
+ensure_pharmacy_upgrade_schema($conn);
+$settings = get_pharmacy_settings($conn);
+$defaultLowStock = (string)max(1, (int)($settings['low_stock_threshold'] ?? 50));
 
 $error = '';
 $form = [
@@ -12,9 +16,12 @@ $form = [
     'qty' => '',
     'cat' => 'Tablet',
     'sp' => '',
+    'mrp' => '',
+    'hsn_code' => '',
+    'gst_percent' => '12',
     'loc' => '',
     'barcode' => '',
-    'min_stock' => '50',
+    'min_stock' => $defaultLowStock,
     'reorder_qty' => '100',
     'composition' => '',
     'contraindications' => '',
@@ -30,9 +37,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
         $form['qty'] = trim($_POST['qty'] ?? '');
         $form['cat'] = trim($_POST['cat'] ?? 'Tablet');
         $form['sp'] = trim($_POST['sp'] ?? '');
+        $form['mrp'] = trim($_POST['mrp'] ?? '');
+        $form['hsn_code'] = trim($_POST['hsn_code'] ?? '');
+        $form['gst_percent'] = trim($_POST['gst_percent'] ?? '12');
         $form['loc'] = trim($_POST['loc'] ?? '');
         $form['barcode'] = trim($_POST['barcode'] ?? '');
-        $form['min_stock'] = trim($_POST['min_stock'] ?? '50');
+        $form['min_stock'] = trim($_POST['min_stock'] ?? $defaultLowStock);
         $form['reorder_qty'] = trim($_POST['reorder_qty'] ?? '100');
         $form['composition'] = trim($_POST['composition'] ?? '');
         $form['contraindications'] = trim($_POST['contraindications'] ?? '');
@@ -40,27 +50,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
 
         $id = (int)$form['medid'];
         $qty = (int)$form['qty'];
-        $price = (float)$form['sp'];
+        $price = round((float)$form['sp'], 2);
+        $mrp = $form['mrp'] !== '' ? round((float)$form['mrp'], 2) : $price;
+        $hsnCode = mb_substr($form['hsn_code'], 0, 20);
+        $gstRaw = (float)$form['gst_percent'];
+        $gstValid = in_array(round($gstRaw, 2), allowed_gst_rates(), true);
+        $gstPercent = normalize_gst_rate($gstRaw);
         $minStock = max(0, (int)$form['min_stock']);
         $reorderQty = max(1, (int)$form['reorder_qty']);
         $barcodeParam = $form['barcode'] !== '' ? $form['barcode'] : null;
         $contraParam = $form['contraindications'] !== '' ? $form['contraindications'] : null;
         $reqRx = (int)$form['requires_rx'];
 
-        if ($id <= 0 || $form['medname'] === '' || $qty < 0 || $price < 0 || $form['loc'] === '') {
+        if ($id <= 0 || $form['medname'] === '' || $qty < 0 || $price < 0 || $mrp < 0 || $form['loc'] === '') {
             $error = 'Please fill in all required medicine fields with valid values.';
+        } elseif (!$gstValid) {
+            $error = 'GST rate must be one of 0%, 5%, 12%, 18%, or 28%.';
+        } elseif ($mrp < $price) {
+            $error = 'MRP cannot be lower than the unit selling price.';
         } else {
             $stmt = $conn->prepare(
-                'INSERT INTO meds (med_id, med_name, med_qty, category, med_price, location_rack, barcode, min_stock, reorder_qty, composition, contraindications, requires_rx)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                'INSERT INTO meds (med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, min_stock, reorder_qty, composition, contraindications, requires_rx)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
             );
             $stmt->bind_param(
-                'isisdssiissi',
+                'isisddsdssiissi',
                 $id,
                 $form['medname'],
                 $qty,
                 $form['cat'],
                 $price,
+                $mrp,
+                $hsnCode,
+                $gstPercent,
                 $form['loc'],
                 $barcodeParam,
                 $minStock,
@@ -82,7 +104,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
 }
 
 $headerBtn = '<a href="inventory-view.php" class="btn btn-secondary btn-sm">' . icon('arrow-left', 16) . '<span>Back to Inventory</span></a>';
-render_page_start('Add New Medicine', 'admin', (string)$_SESSION['user'], 'Register a new medicine SKU, barcode, reorder thresholds, and clinical notes', $headerBtn);
+render_page_start('Add New Medicine', 'admin', (string)$_SESSION['user'], 'Register a new medicine SKU, HSN/GST slab, MRP, barcode, and clinical notes', $headerBtn);
 ?>
 
 <section class="card form-card">
@@ -131,8 +153,32 @@ render_page_start('Add New Medicine', 'admin', (string)$_SESSION['user'], 'Regis
       </div>
 
       <div class="form-field">
-        <label for="sp">Unit Price (₹) <span class="req" aria-hidden="true">*</span></label>
+        <label for="sp">Selling Price / Tax-Incl. (<?= e(get_currency_symbol()) ?>) <span class="req" aria-hidden="true">*</span></label>
         <input type="number" id="sp" name="sp" step="0.01" min="0" value="<?= e($form['sp']) ?>" placeholder="0.00" required>
+      </div>
+
+      <div class="form-field">
+        <label for="mrp">MRP (<?= e(get_currency_symbol()) ?>)</label>
+        <input type="number" id="mrp" name="mrp" step="0.01" min="0" value="<?= e($form['mrp']) ?>" placeholder="Defaults to Selling Price">
+        <span class="field-hint">Maximum Retail Price (tax-inclusive).</span>
+      </div>
+
+      <div class="form-field">
+        <label for="hsn_code">HSN Code</label>
+        <input type="text" id="hsn_code" name="hsn_code" maxlength="20" value="<?= e($form['hsn_code']) ?>" placeholder="e.g., 30049099">
+      </div>
+
+      <div class="form-field">
+        <label for="gst_percent">GST Rate (%) <span class="req" aria-hidden="true">*</span></label>
+        <select id="gst_percent" name="gst_percent" required>
+          <?php foreach (allowed_gst_rates() as $rate):
+            $rateInt = (string)(int)$rate;
+          ?>
+            <option value="<?= e($rateInt) ?>"<?= abs((float)$form['gst_percent'] - $rate) < 0.001 ? ' selected' : '' ?>>
+              <?= e($rateInt) ?>% (CGST <?= e(rtrim(rtrim(number_format($rate / 2, 2), '0'), '.')) ?>% + SGST <?= e(rtrim(rtrim(number_format($rate / 2, 2), '0'), '.')) ?>%)
+            </option>
+          <?php endforeach; ?>
+        </select>
       </div>
 
       <div class="form-field">
