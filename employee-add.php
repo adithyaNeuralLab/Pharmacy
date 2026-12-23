@@ -2,6 +2,7 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_admin();
 
@@ -58,6 +59,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
                 }
 
                 $conn->commit();
+                audit_log('employee_create', 'employee', (string)$id, null, [
+                    'e_id' => $id,
+                    'e_fname' => $form['efname'],
+                    'e_lname' => $form['elname'],
+                    'e_type' => $form['etype'],
+                    'e_sal' => $sal,
+                    'e_username' => $form['e_username'] !== '' ? $form['e_username'] : null,
+                ], $conn);
                 $conn->close();
                 redirect_with_flash('employee-view.php', 'success', 'Employee "' . $form['efname'] . ' ' . $form['elname'] . '" added successfully.');
             } catch (Throwable $e) {

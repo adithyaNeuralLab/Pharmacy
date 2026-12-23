@@ -160,6 +160,18 @@ function nav_sections_for_role(string $role): array
                         'icon' => 'settings',
                         'matches' => ['settings.php'],
                     ],
+                    [
+                        'label' => 'Audit Trail',
+                        'href' => 'audit-log.php',
+                        'icon' => 'activity',
+                        'matches' => ['audit-log.php'],
+                    ],
+                    [
+                        'label' => 'Account Security',
+                        'href' => 'change-password.php',
+                        'icon' => 'lock',
+                        'matches' => ['change-password.php', 'security-2fa.php'],
+                    ],
                 ],
             ],
         ];
@@ -236,6 +248,17 @@ function nav_sections_for_role(string $role): array
                 ],
             ],
         ],
+        [
+            'heading' => 'Account',
+            'items' => [
+                [
+                    'label' => 'Change Password',
+                    'href' => 'change-password.php',
+                    'icon' => 'lock',
+                    'matches' => ['change-password.php'],
+                ],
+            ],
+        ],
     ];
 }
 
@@ -249,6 +272,8 @@ function render_page_start(string $title, string $role, string $userLabel, strin
     $logoutHref = $role === 'admin' ? 'logout.php' : 'logout1.php';
     $homeHref = $role === 'admin' ? 'adminmainpage.php' : 'pharmmainpage.php';
     $roleBadge = $role === 'admin' ? 'Administrator' : 'Pharmacist';
+    $sessionTimeoutSec = get_session_timeout_seconds($GLOBALS['conn'] ?? null);
+    $GLOBALS['PHARMACIA_LOGOUT_HREF'] = $logoutHref;
     $flash = get_flash();
     ?>
 <!DOCTYPE html>
@@ -272,7 +297,10 @@ function render_page_start(string $title, string $role, string $userLabel, strin
   </script>
   <link rel="stylesheet" href="assets/css/app.css">
 </head>
-<body class="app-shell">
+<body class="app-shell"
+      data-session-timeout="<?= (int)$sessionTimeoutSec ?>"
+      data-logout-url="<?= e($logoutHref) ?>"
+      data-csrf-token="<?= e(csrf_token()) ?>">
   <a href="#main-content" class="skip-link">Skip to main content</a>
 
   <div class="shell-layout">

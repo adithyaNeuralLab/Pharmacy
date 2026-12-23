@@ -93,6 +93,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
             );
             if ($stmt->execute()) {
                 $stmt->close();
+                audit_log('medicine_create', 'medicine', (string)$id, null, [
+                    'med_id' => $id,
+                    'med_name' => $form['medname'],
+                    'med_qty' => $qty,
+                    'category' => $form['cat'],
+                    'med_price' => $price,
+                    'mrp' => $mrp,
+                    'hsn_code' => $hsnCode,
+                    'gst_percent' => $gstPercent,
+                    'location_rack' => $form['loc'],
+                ], $conn);
                 $conn->close();
                 redirect_with_flash('inventory-view.php', 'success', 'Medicine "' . $form['medname'] . '" added to inventory.');
             } else {

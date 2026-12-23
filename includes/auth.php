@@ -74,6 +74,198 @@ function verify_user_password(string $inputPassword, string $storedPassword): ar
     return ['valid' => $valid, 'needs_rehash' => $valid];
 }
 
+/**
+ * Enforce strong password policy: minimum 8 characters, at least 1 uppercase, 1 lowercase, and 1 digit.
+ * Returns null if valid, or a human-readable validation error string.
+ */
+function validate_password_policy(string $password): ?string
+{
+    if (strlen($password) < 8) {
+        return 'Password must be at least 8 characters long.';
+    }
+    if (!preg_match('/[A-Z]/', $password)) {
+        return 'Password must contain at least one uppercase letter (A-Z).';
+    }
+    if (!preg_match('/[a-z]/', $password)) {
+        return 'Password must contain at least one lowercase letter (a-z).';
+    }
+    if (!preg_match('/[0-9]/', $password)) {
+        return 'Password must contain at least one digit (0-9).';
+    }
+    return null;
+}
+
+/**
+ * Generate a cryptographically random temporary password that satisfies the password policy.
+ */
+function generate_temp_password(int $length = 12): string
+{
+    $upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+    $lower = 'abcdefghjkmnpqrstuvwxyz';
+    $digits = '23456789';
+    $all = $upper . $lower . $digits;
+
+    $chars = [
+        $upper[random_int(0, strlen($upper) - 1)],
+        $lower[random_int(0, strlen($lower) - 1)],
+        $digits[random_int(0, strlen($digits) - 1)],
+    ];
+    for ($i = count($chars); $i < max(8, $length); $i++) {
+        $chars[] = $all[random_int(0, strlen($all) - 1)];
+    }
+    // Fisher-Yates shuffle with CSPRNG
+    for ($i = count($chars) - 1; $i > 0; $i--) {
+        $j = random_int(0, $i);
+        [$chars[$i], $chars[$j]] = [$chars[$j], $chars[$i]];
+    }
+    return implode('', $chars);
+}
+
+function get_client_ip(): string
+{
+    $ip = trim((string)($_SERVER['REMOTE_ADDR'] ?? ''));
+    return substr($ip, 0, 45);
+}
+
+function destroy_current_session(): void
+{
+    $_SESSION = [];
+    if (PHP_SAPI !== 'cli' && ini_get('session.use_cookies')) {
+        $params = session_get_cookie_params();
+        setcookie(
+            session_name(),
+            '',
+            time() - 42000,
+            $params['path'],
+            $params['domain'],
+            $params['secure'],
+            $params['httponly']
+        );
+    }
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        session_destroy();
+    }
+}
+
+/**
+ * Resolve configured inactivity timeout in seconds (default 20 minutes = 1200 seconds).
+ */
+function get_session_timeout_seconds(?mysqli $conn = null): int
+{
+    $minutes = 20;
+    $db = $conn ?? ($GLOBALS['conn'] ?? null);
+    if ($db instanceof mysqli && function_exists('get_pharmacy_settings')) {
+        $s = get_pharmacy_settings($db);
+        $cfg = (int)($s['session_timeout_minutes'] ?? 20);
+        if ($cfg >= 1 && $cfg <= 480) {
+            $minutes = $cfg;
+        }
+    } elseif (!empty($_SESSION['session_timeout_seconds'])) {
+        return max(60, (int)$_SESSION['session_timeout_seconds']);
+    }
+    $seconds = $minutes * 60;
+    $_SESSION['session_timeout_seconds'] = $seconds;
+    return $seconds;
+}
+
+/**
+ * Enforce session inactivity timeout, optional single-active-session token check,
+ * and forced temporary-password change redirect.
+ * When $returnStatusOnly is true, returns ['ok' => bool, 'reason' => string, 'timeout_seconds' => int]
+ * instead of redirecting/exiting (useful for keepalive endpoint & unit tests).
+ */
+function enforce_session_security(?mysqli $conn = null, bool $returnStatusOnly = false): array
+{
+    $db = $conn ?? ($GLOBALS['conn'] ?? null);
+    $role = (string)($_SESSION['role'] ?? '');
+    $loginUrl = $role === 'pharmacist' ? 'mainpage1.php' : 'mainpage.php';
+    $timeoutSec = get_session_timeout_seconds($db);
+    $now = time();
+
+    // 1. Inactivity timeout check
+    if (!empty($_SESSION['last_activity']) && ($now - (int)$_SESSION['last_activity']) >= $timeoutSec) {
+        if ($db instanceof mysqli && function_exists('audit_log')) {
+            audit_log('session_timeout', 'auth', $role === 'admin' ? (string)($_SESSION['admin_id'] ?? 1) : (string)($_SESSION['user'] ?? ''), null, ['timeout_seconds' => $timeoutSec], $db);
+        }
+        destroy_current_session();
+        if ($returnStatusOnly) {
+            return ['ok' => false, 'reason' => 'timeout', 'timeout_seconds' => $timeoutSec];
+        }
+        if (PHP_SAPI !== 'cli' && session_status() === PHP_SESSION_NONE) {
+            session_start();
+        }
+        set_flash('warning', 'Your session expired due to inactivity. Please sign in again.');
+        header('Location: ' . $loginUrl);
+        exit();
+    }
+
+    // 2. Optional single-active-session enforcement
+    if ($db instanceof mysqli && function_exists('get_pharmacy_settings')) {
+        $settings = get_pharmacy_settings($db);
+        if (($settings['single_active_session'] ?? '0') === '1' && !empty($_SESSION['session_token'])) {
+            $sessionToken = (string)$_SESSION['session_token'];
+            $dbToken = null;
+            try {
+                if ($role === 'admin') {
+                    $aid = (int)($_SESSION['admin_id'] ?? 1);
+                    $stmt = $db->prepare('SELECT session_token FROM admin WHERE id = ? LIMIT 1');
+                    if ($stmt) {
+                        $stmt->bind_param('i', $aid);
+                        $stmt->execute();
+                        $row = $stmt->get_result()->fetch_assoc();
+                        $dbToken = $row ? ($row['session_token'] ?? null) : null;
+                        $stmt->close();
+                    }
+                } elseif ($role === 'pharmacist') {
+                    $eid = (int)($_SESSION['user'] ?? 0);
+                    $stmt = $db->prepare('SELECT session_token FROM emplogin WHERE e_id = ? LIMIT 1');
+                    if ($stmt) {
+                        $stmt->bind_param('i', $eid);
+                        $stmt->execute();
+                        $row = $stmt->get_result()->fetch_assoc();
+                        $dbToken = $row ? ($row['session_token'] ?? null) : null;
+                        $stmt->close();
+                    }
+                }
+            } catch (Throwable $e) {
+                $dbToken = $sessionToken; // Fail open only if schema column not yet upgraded
+            }
+
+            if ($dbToken !== null && $dbToken !== '' && !hash_equals((string)$dbToken, $sessionToken)) {
+                if (function_exists('audit_log')) {
+                    audit_log('session_revoked', 'auth', $role === 'admin' ? (string)($_SESSION['admin_id'] ?? 1) : (string)($_SESSION['user'] ?? ''), null, ['reason' => 'single_active_session'], $db);
+                }
+                destroy_current_session();
+                if ($returnStatusOnly) {
+                    return ['ok' => false, 'reason' => 'revoked', 'timeout_seconds' => $timeoutSec];
+                }
+                if (PHP_SAPI !== 'cli' && session_status() === PHP_SESSION_NONE) {
+                    session_start();
+                }
+                set_flash('warning', 'You were signed out because your account was logged in from another session.');
+                header('Location: ' . $loginUrl);
+                exit();
+            }
+        }
+    }
+
+    // Refresh activity timestamp
+    $_SESSION['last_activity'] = $now;
+
+    // 3. Forced password change check (after admin temporary password reset)
+    if (!$returnStatusOnly && !empty($_SESSION['must_change_password'])) {
+        $currentScript = basename((string)($_SERVER['PHP_SELF'] ?? ''));
+        $allowedPages = ['change-password.php', 'logout.php', 'logout1.php', 'session-keepalive.php'];
+        if (!in_array($currentScript, $allowedPages, true)) {
+            set_flash('warning', 'You signed in with a temporary password. Please set a new strong password to continue.');
+            header('Location: change-password.php');
+            exit();
+        }
+    }
+
+    return ['ok' => true, 'reason' => 'active', 'timeout_seconds' => $timeoutSec];
+}
+
 function check_login_rate_limit(string $portalKey): ?string
 {
     $now = time();
@@ -150,6 +342,7 @@ function require_admin(): void
         header('Location: mainpage.php');
         exit();
     }
+    enforce_session_security($GLOBALS['conn'] ?? null);
     send_no_cache_headers();
 }
 
@@ -160,6 +353,7 @@ function require_pharmacist(): void
         header('Location: mainpage1.php');
         exit();
     }
+    enforce_session_security($GLOBALS['conn'] ?? null);
     send_no_cache_headers();
 }
 
@@ -167,12 +361,14 @@ function require_authenticated(mysqli $conn): array
 {
     $role = $_SESSION['role'] ?? '';
     if (!empty($_SESSION['user']) && $role === 'admin') {
+        enforce_session_security($conn);
         send_no_cache_headers();
-        return ['role' => 'admin', 'label' => (string)$_SESSION['user'], 'is_admin' => true];
+        return ['role' => 'admin', 'label' => (string)$_SESSION['user'], 'is_admin' => true, 'user_id' => (int)($_SESSION['admin_id'] ?? 1)];
     }
     if (!empty($_SESSION['user']) && $role === 'pharmacist') {
+        enforce_session_security($conn);
         send_no_cache_headers();
-        return ['role' => 'pharmacist', 'label' => get_pharmacist_name($conn), 'is_admin' => false];
+        return ['role' => 'pharmacist', 'label' => get_pharmacist_name($conn), 'is_admin' => false, 'user_id' => (int)$_SESSION['user']];
     }
     set_flash('warning', 'Please sign in to continue.');
     header('Location: mainpage.php');

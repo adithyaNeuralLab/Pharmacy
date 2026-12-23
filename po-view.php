@@ -2,6 +2,7 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_admin();
 
@@ -73,10 +74,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } elseif (isset($_POST['set_status'])) {
         $newStatus = $_POST['set_status'];
         if (in_array($newStatus, ['Ordered', 'Cancelled'], true)) {
+            $oldStatus = '';
+            $stmtOld = $conn->prepare('SELECT status FROM purchase_orders WHERE po_id = ? LIMIT 1');
+            if ($stmtOld) {
+                $stmtOld->bind_param('i', $poId);
+                $stmtOld->execute();
+                if ($rOld = $stmtOld->get_result()->fetch_assoc()) {
+                    $oldStatus = (string)$rOld['status'];
+                }
+                $stmtOld->close();
+            }
             $stmt = $conn->prepare("UPDATE purchase_orders SET status = ? WHERE po_id = ? AND status IN ('Draft', 'Ordered')");
             $stmt->bind_param('si', $newStatus, $poId);
             $stmt->execute();
+            $affected = $stmt->affected_rows;
             $stmt->close();
+            if ($affected > 0) {
+                audit_log('po_status_change', 'purchase_order', (string)$poId, ['status' => $oldStatus], ['status' => $newStatus], $conn);
+            }
             $conn->close();
             redirect_with_flash('po-view.php?id=' . $poId, 'success', 'PO #' . $poId . ' marked as ' . $newStatus . '.');
         }
@@ -154,6 +169,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $updPo->close();
 
                     $conn->commit();
+                    audit_log('po_status_change', 'purchase_order', (string)$poId, ['status' => $poCheck['status']], [
+                        'status' => 'Received',
+                        'items_received' => count($poItems),
+                    ], $conn);
                     $conn->close();
                     redirect_with_flash('po-view.php?id=' . $poId, 'success', 'Purchase Order #' . $poId . ' received! Stock & FEFO batches updated.');
                 } catch (Throwable $e) {

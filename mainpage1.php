@@ -2,6 +2,9 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/icons.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
+
+ensure_pharmacy_upgrade_schema($conn);
 
 if (!empty($_SESSION['user']) && ($_SESSION['role'] ?? '') === 'pharmacist') {
     header('Location: pharmmainpage.php');
@@ -28,7 +31,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } elseif ($usernameValue === '' || $password === '') {
             $error = 'Please enter both username and password.';
         } else {
-            $stmt = $conn->prepare('SELECT e_id, e_pass FROM emplogin WHERE e_username = ? LIMIT 1');
+            $stmt = $conn->prepare('SELECT e_id, e_pass, must_change_password FROM emplogin WHERE e_username = ? LIMIT 1');
             $stmt->bind_param('s', $usernameValue);
             $stmt->execute();
             $res = $stmt->get_result();
@@ -38,13 +41,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $check = $row ? verify_user_password($password, (string)$row['e_pass']) : ['valid' => false, 'needs_rehash' => false];
             if (!$row || !$check['valid']) {
                 record_login_failure('pharmacist');
+                audit_log(
+                    'login_failed',
+                    'auth',
+                    $usernameValue,
+                    null,
+                    ['username' => $usernameValue, 'portal' => 'pharmacist', 'reason' => 'invalid_credentials'],
+                    $conn,
+                    ['user_id' => null, 'role' => 'guest']
+                );
                 $error = 'Invalid pharmacist username or password.';
             } else {
+                $eid = (int)$row['e_id'];
                 if ($check['needs_rehash']) {
                     $newHash = password_hash($password, PASSWORD_DEFAULT);
                     $updHash = $conn->prepare('UPDATE emplogin SET e_pass = ? WHERE e_id = ?');
                     if ($updHash) {
-                        $eid = (int)$row['e_id'];
                         $updHash->bind_param('si', $newHash, $eid);
                         $updHash->execute();
                         $updHash->close();
@@ -53,8 +65,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 clear_login_failures('pharmacist');
                 session_regenerate_id(true);
                 rotate_csrf_token();
-                $_SESSION['user'] = (int)$row['e_id'];
+
+                $sessionToken = bin2hex(random_bytes(32));
+                $updTok = $conn->prepare('UPDATE emplogin SET session_token = ? WHERE e_id = ?');
+                if ($updTok) {
+                    $updTok->bind_param('si', $sessionToken, $eid);
+                    $updTok->execute();
+                    $updTok->close();
+                }
+
+                $mustChange = !empty($row['must_change_password']);
+                $_SESSION['user'] = $eid;
                 $_SESSION['role'] = 'pharmacist';
+                $_SESSION['session_token'] = $sessionToken;
+                $_SESSION['last_activity'] = time();
+                $_SESSION['must_change_password'] = $mustChange;
+                get_session_timeout_seconds($conn);
+
+                audit_log(
+                    'login_success',
+                    'auth',
+                    (string)$eid,
+                    null,
+                    ['username' => $usernameValue, 'must_change_password' => $mustChange],
+                    $conn,
+                    ['user_id' => $eid, 'role' => 'pharmacist']
+                );
+
+                if ($mustChange) {
+                    set_flash('warning', 'You signed in with a temporary password. Please set a new strong password to continue.');
+                    header('Location: change-password.php');
+                    exit();
+                }
+
                 $name = get_pharmacist_name($conn);
                 set_flash('success', 'Welcome back, ' . $name . '!');
                 header('Location: pharmmainpage.php');
@@ -98,14 +141,14 @@ $flash = get_flash();
         <div>
           <span class="auth-hero-badge"><?= icon('cross', 16) ?> Pharmacia DBMS</span>
           <h1>Pharmacist Point of Sale &amp; Dispensing</h1>
-          <p>Fast medicine lookup by rack location, customer registration, and instant invoice generation.</p>
+          <p>Fast medicine lookup by rack location, FEFO batch dispensing, GST billing, and split-mode receipts.</p>
         </div>
 
         <ul class="auth-feature-list" role="list">
           <li><?= icon('check', 16) ?> Instant medicine &amp; rack location search</li>
-          <li><?= icon('check', 16) ?> Stock-validated point-of-sale billing</li>
-          <li><?= icon('check', 16) ?> Quick customer lookup &amp; onboarding</li>
-          <li><?= icon('check', 16) ?> Print-ready customer receipts</li>
+          <li><?= icon('check', 16) ?> Stock-validated GST point-of-sale billing</li>
+          <li><?= icon('check', 16) ?> Digital prescription &amp; interaction alerts</li>
+          <li><?= icon('check', 16) ?> Print-ready GST tax invoices</li>
         </ul>
       </section>
 
@@ -137,7 +180,7 @@ $flash = get_flash();
             <input type="text" id="uname" name="uname" value="<?= e($usernameValue) ?>" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" required autofocus>
           </div>
 
-          <div class="form-field" style="margin-block-end: 1.25rem;">
+          <div class="form-field" style="margin-block-end: 1rem;">
             <label for="pwd">Password <span class="req" aria-hidden="true">*</span></label>
             <div class="password-wrap">
               <input type="password" id="pwd" name="pwd" autocomplete="current-password" required>
@@ -145,6 +188,10 @@ $flash = get_flash();
                 <?= icon('eye', 18) ?>
               </button>
             </div>
+          </div>
+
+          <div style="margin-block-end: 1rem; text-align: end;">
+            <a href="forgot-password.php?role=pharmacist" class="field-hint">Forgot password?</a>
           </div>
 
           <button type="submit" name="submit" value="1" class="btn btn-primary" style="inline-size: 100%;">Sign In as Pharmacist</button>

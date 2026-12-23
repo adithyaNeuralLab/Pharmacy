@@ -48,6 +48,12 @@ try {
             fefo_restore_stock($conn, $mid, (int)$itemRow['sale_qty'], $itemRow['batch_no']);
             $conn->commit();
             recalculate_sale_total($conn, $slid);
+            audit_log('pos_item_delete', 'sale_item', $slid . ':' . $mid, [
+                'sale_id' => $slid,
+                'med_id' => $mid,
+                'sale_qty' => (int)$itemRow['sale_qty'],
+                'batch_no' => $itemRow['batch_no'],
+            ], null, $conn);
             $conn->close();
             redirect_with_flash($returnTarget . '?sid=' . $slid, 'success', 'Item removed from order and batch stock restored.');
         }

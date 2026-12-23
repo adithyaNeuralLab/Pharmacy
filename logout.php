@@ -1,20 +1,32 @@
 <?php
+require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !verify_csrf()) {
     if (!empty($_SESSION['user']) && ($_SESSION['role'] ?? '') === 'admin') {
         redirect_with_flash('adminmainpage.php', 'warning', 'Invalid logout request.');
     }
+    $conn->close();
     header('Location: mainpage.php');
     exit();
 }
 
-$_SESSION = [];
-if (ini_get('session.use_cookies')) {
-    $params = session_get_cookie_params();
-    setcookie(session_name(), '', time() - 42000, $params['path'], $params['domain'], $params['secure'], $params['httponly']);
+if (!empty($_SESSION['user']) && ($_SESSION['role'] ?? '') === 'admin') {
+    $aid = (int)($_SESSION['admin_id'] ?? 1);
+    $uname = (string)$_SESSION['user'];
+    ensure_pharmacy_upgrade_schema($conn);
+    $stmt = $conn->prepare('UPDATE admin SET session_token = NULL WHERE id = ?');
+    if ($stmt) {
+        $stmt->bind_param('i', $aid);
+        $stmt->execute();
+        $stmt->close();
+    }
+    audit_log('logout', 'auth', (string)$aid, ['username' => $uname, 'role' => 'admin'], null, $conn, ['user_id' => $aid, 'role' => 'admin']);
 }
-session_destroy();
+
+$conn->close();
+destroy_current_session();
 
 header('Location: mainpage.php');
 exit();

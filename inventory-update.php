@@ -47,6 +47,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
         } elseif ($mrp < $price) {
             $error = 'MRP cannot be lower than the unit selling price.';
         } else {
+            // Capture previous snapshot for audit trail & price/stock change detection
+            $oldMed = null;
+            $stmtOld = $conn->prepare('SELECT med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, location_rack, min_stock, reorder_qty FROM meds WHERE med_id = ? LIMIT 1');
+            if ($stmtOld) {
+                $stmtOld->bind_param('i', $id);
+                $stmtOld->execute();
+                $oldMed = $stmtOld->get_result()->fetch_assoc();
+                $stmtOld->close();
+            }
+
             $stmt = $conn->prepare(
                 'UPDATE meds
                  SET med_name = ?, med_qty = ?, category = ?, med_price = ?, mrp = ?, hsn_code = ?, gst_percent = ?, location_rack = ?,
@@ -73,6 +83,42 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
             );
             if ($stmt->execute()) {
                 $stmt->close();
+                $newMedSnap = [
+                    'med_id' => $id,
+                    'med_name' => $name,
+                    'med_qty' => $qty,
+                    'category' => $cat,
+                    'med_price' => $price,
+                    'mrp' => $mrp,
+                    'hsn_code' => $hsnCode,
+                    'gst_percent' => $gstPercent,
+                    'location_rack' => $loc,
+                    'min_stock' => $minStock,
+                    'reorder_qty' => $reorderQty,
+                ];
+                audit_log('medicine_update', 'medicine', (string)$id, $oldMed, $newMedSnap, $conn);
+                if ($oldMed) {
+                    if (abs((float)$oldMed['med_price'] - $price) >= 0.005 || abs((float)$oldMed['mrp'] - $mrp) >= 0.005) {
+                        audit_log(
+                            'price_change',
+                            'medicine',
+                            (string)$id,
+                            ['med_name' => $oldMed['med_name'], 'med_price' => (float)$oldMed['med_price'], 'mrp' => (float)$oldMed['mrp']],
+                            ['med_name' => $name, 'med_price' => $price, 'mrp' => $mrp],
+                            $conn
+                        );
+                    }
+                    if ((int)$oldMed['med_qty'] !== $qty) {
+                        audit_log(
+                            'stock_adjust',
+                            'medicine',
+                            (string)$id,
+                            ['med_name' => $oldMed['med_name'], 'med_qty' => (int)$oldMed['med_qty']],
+                            ['med_name' => $name, 'med_qty' => $qty, 'delta' => $qty - (int)$oldMed['med_qty'], 'source' => 'inventory_edit'],
+                            $conn
+                        );
+                    }
+                }
                 $conn->close();
                 redirect_with_flash('inventory-view.php', 'success', 'Medicine "' . $name . '" updated successfully.');
             } else {

@@ -2,6 +2,7 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_admin();
 
@@ -33,6 +34,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
         } elseif ($newPass !== '' && strlen($newPass) < 6) {
             $error = 'New portal password must be at least 6 characters long.';
         } else {
+            $oldEmp = null;
+            $stmtOld = $conn->prepare('SELECT e_id, e_fname, e_lname, e_type, e_sal, e_phno, e_mail FROM employee WHERE e_id = ? LIMIT 1');
+            if ($stmtOld) {
+                $stmtOld->bind_param('i', $id);
+                $stmtOld->execute();
+                $oldEmp = $stmtOld->get_result()->fetch_assoc();
+                $stmtOld->close();
+            }
+
             $conn->begin_transaction();
             try {
                 $stmt = $conn->prepare('UPDATE employee SET e_fname = ?, e_lname = ?, bdate = ?, e_age = ?, e_sex = ?, e_type = ?, e_jdate = ?, e_sal = ?, e_phno = ?, e_mail = ?, e_add = ? WHERE e_id = ?');
@@ -49,6 +59,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
                 }
 
                 $conn->commit();
+                audit_log('employee_update', 'employee', (string)$id, $oldEmp, [
+                    'e_id' => $id,
+                    'e_fname' => $fname,
+                    'e_lname' => $lname,
+                    'e_type' => $etype,
+                    'e_sal' => $sal,
+                    'e_phno' => $phno,
+                    'e_mail' => $mail,
+                    'password_updated' => $newPass !== '',
+                ], $conn);
                 $conn->close();
                 redirect_with_flash('employee-view.php', 'success', 'Employee "' . $fname . ' ' . $lname . '" updated successfully.');
             } catch (Throwable $e) {

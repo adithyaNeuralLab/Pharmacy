@@ -1990,6 +1990,103 @@ dialog.modal-dialog::backdrop {
   }
 }
 
+/* ==========================================================================
+   Audit Trail JSON Diff Viewer, Pagination & TOTP 2FA Setup
+   ========================================================================== */
+
+.audit-diff-row > td {
+  background: var(--bg-surface-alt);
+  padding: 0.9rem 1rem;
+}
+
+.audit-diff-panel {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  padding: 0.9rem;
+}
+
+.audit-diff-changed td {
+  background: var(--warning-soft);
+}
+
+.audit-diff-old {
+  color: var(--danger);
+  word-break: break-word;
+}
+
+.audit-diff-new {
+  color: var(--success);
+  word-break: break-word;
+}
+
+.audit-json-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.85rem;
+}
+
+.audit-json-pre {
+  margin: 0.3rem 0 0;
+  padding: 0.65rem 0.75rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface-alt);
+  color: var(--text-primary);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  overflow-x: auto;
+  max-block-size: 260px;
+}
+
+.pagination-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-block-start: 1rem;
+  padding-block-start: 0.85rem;
+  border-block-start: 1px solid var(--border-color);
+}
+
+.btn.is-disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.totp-setup-box {
+  padding: 0.95rem 1rem;
+  margin-block-end: 0.85rem;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-alt);
+  border: 1px solid var(--border-color);
+}
+
+.backup-codes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 0.65rem;
+}
+
+.backup-code-chip {
+  display: block;
+  text-align: center;
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-input);
+  background: var(--bg-surface-alt);
+  font-size: 0.96rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--text-primary);
+}
+
+@media (max-width: 768px) {
+  .audit-json-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (forced-colors: active) {
   .nav-link.is-active,
   .chip-btn[aria-pressed="true"],

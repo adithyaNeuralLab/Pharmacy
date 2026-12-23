@@ -2,6 +2,7 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_admin();
 
@@ -72,6 +73,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
                 $stmtBatch->close();
 
                 $conn->commit();
+                audit_log('stock_adjust', 'purchase', (string)$pid, null, [
+                    'p_id' => $pid,
+                    'sup_id' => $sid,
+                    'med_id' => $mid,
+                    'batch_no' => $batchNo,
+                    'delta' => $qty,
+                    'p_cost' => $cost,
+                    'source' => 'purchase_add',
+                ], $conn);
                 $conn->close();
                 redirect_with_flash('purchase-view.php', 'success', 'Purchase #' . $pid . ' (Batch ' . $batchNo . ') recorded and inventory stock updated.');
             } catch (Throwable $e) {

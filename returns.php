@@ -79,6 +79,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $procBy
                     );
                     $stmt->execute();
+                    $newReturnId = (int)$conn->insert_id;
                     $stmt->close();
 
                     if ($returnType === 'Customer' && $restock) {
@@ -101,6 +102,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     }
 
                     $conn->commit();
+                    audit_log('return_create', 'return', (string)$newReturnId, null, [
+                        'return_type' => $returnType,
+                        'sale_id' => $saleParam,
+                        'sup_id' => $supParam,
+                        'med_id' => $medId,
+                        'batch_no' => $batchParam,
+                        'return_qty' => $qty,
+                        'refund_amount' => $refundAmt,
+                        'restock' => $restock,
+                        'refund_status' => $status,
+                    ], $conn);
                     $conn->close();
                     redirect_with_flash('returns.php', 'success', $returnType . ' return recorded successfully.');
                 } catch (Throwable $e) {
@@ -113,10 +125,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $retId = (int)($_POST['return_id'] ?? 0);
         $newStatus = $_POST['mark_status'];
         if ($retId > 0 && in_array($newStatus, ['Refunded', 'Credited'], true)) {
+            $oldStatus = 'Pending';
+            $stmtOld = $conn->prepare('SELECT refund_status FROM returns WHERE return_id = ? LIMIT 1');
+            if ($stmtOld) {
+                $stmtOld->bind_param('i', $retId);
+                $stmtOld->execute();
+                if ($rOld = $stmtOld->get_result()->fetch_assoc()) {
+                    $oldStatus = (string)$rOld['refund_status'];
+                }
+                $stmtOld->close();
+            }
             $stmt = $conn->prepare('UPDATE returns SET refund_status = ? WHERE return_id = ?');
             $stmt->bind_param('si', $newStatus, $retId);
             $stmt->execute();
             $stmt->close();
+            audit_log('return_status_change', 'return', (string)$retId, ['refund_status' => $oldStatus], ['refund_status' => $newStatus], $conn);
             $conn->close();
             redirect_with_flash('returns.php', 'success', 'Return #' . $retId . ' marked as ' . $newStatus . '.');
         }

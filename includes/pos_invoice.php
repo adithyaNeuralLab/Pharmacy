@@ -218,6 +218,18 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
         }
 
         $conn->commit();
+        audit_log('pos_finalize', 'sale', (string)$sid, ['status' => 'Draft'], [
+            'status' => 'Finalized',
+            'subtotal' => $calc['subtotal'],
+            'bill_discount_amt' => $calc['bill_discount_amt'],
+            'loyalty_discount' => $calc['loyalty_discount'],
+            'taxable_amt' => $calc['taxable_amt'],
+            'cgst_amt' => $calc['cgst_amt'],
+            'sgst_amt' => $calc['sgst_amt'],
+            'round_off' => $calc['round_off'],
+            'total_amt' => $netTotal,
+            'payments' => $payments,
+        ], $conn);
         return [
             'ok' => true,
             'net_total' => $netTotal,

@@ -4,7 +4,11 @@ Pharmacia DBMS - Automated Security & End-to-End Integration Test Suite.
 Runs against a live PHP + MariaDB instance (configured via env vars or args).
 """
 
+import base64
+import hashlib
+import hmac
 import io
+import json
 import os
 import re
 import socket
@@ -19,6 +23,19 @@ from urllib.parse import urljoin
 import requests
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def totp_rfc6238(secret_b32: str, timestamp: int | None = None, period: int = 30, digits: int = 6) -> str:
+    """Pure-Python RFC 6238 TOTP generator matching includes/totp.php."""
+    clean = re.sub(r"[^A-Z2-7]", "", secret_b32.upper())
+    pad = (-len(clean)) % 8
+    key = base64.b32decode(clean + ("=" * pad))
+    counter = int((timestamp if timestamp is not None else time.time()) // period)
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return str(code % (10 ** digits)).zfill(digits)
 
 
 def extract_csrf(html: str) -> str:
@@ -68,15 +85,34 @@ def run_static_checks(php_exe: str) -> None:
     assert "'admin123'" not in sql_text and "'pharma123'" not in sql_text, "Plaintext seed passwords still in pharmacy.sql!"
     assert "CREATE TABLE `settings`" in sql_text, "Missing settings table in pharmacy.sql"
     assert "CREATE TABLE `sales_payments`" in sql_text, "Missing sales_payments table in pharmacy.sql"
+    assert "CREATE TABLE `audit_log`" in sql_text, "Missing audit_log table in pharmacy.sql"
     assert "`hsn_code`" in sql_text and "`gst_percent`" in sql_text and "`mrp`" in sql_text, "Missing GST/HSN/MRP columns in pharmacy.sql"
+    assert "`totp_secret`" in sql_text and "`must_change_password`" in sql_text and "`session_token`" in sql_text, "Missing security columns in pharmacy.sql"
     assert (ROOT / "uploads" / ".htaccess").is_file(), "Missing uploads/.htaccess"
     assert (ROOT / "uploads" / "prescriptions" / ".htaccess").is_file(), "Missing uploads/prescriptions/.htaccess"
     assert (ROOT / "uploads" / "logos" / ".htaccess").is_file(), "Missing uploads/logos/.htaccess"
     js_text = (ROOT / "assets" / "js" / "app.js").read_text(encoding="utf-8")
     assert "/^[=+\\-@\\t\\r]/" in js_text, "Missing CSV formula injection sanitization in app.js"
+    assert "initSessionTimeoutMonitor" in js_text, "Missing session timeout monitor in app.js"
     auth_text = (ROOT / "includes" / "auth.php").read_text(encoding="utf-8")
     assert "function csv_safe_cell" in auth_text, "Missing server-side csv_safe_cell helper in includes/auth.php"
-    print(f"      Passed ({len(php_files)} PHP files linted, static security checks OK).")
+
+    # Unit-test pure-PHP TOTP RFC 6238 & server-side session inactivity timeout via PHP CLI
+    cli_test = (
+        "require 'includes/auth.php'; require 'includes/totp.php'; "
+        "$sec = totp_generate_secret(32); $c = totp_at($sec, 1700000000); "
+        "if (!totp_verify($sec, $c, 0, 1700000000)) exit(11); "
+        "if (totp_verify($sec, '000000', 0, 1700000000) && $c !== '000000') exit(12); "
+        "if (validate_password_policy('short1A') === null) exit(13); "
+        "if (validate_password_policy('ValidPass1') !== null) exit(14); "
+        "$_SESSION = ['user' => 'admin', 'role' => 'admin', 'session_timeout_seconds' => 1200, 'last_activity' => time() - 1205]; "
+        "$st = enforce_session_security(null, true); "
+        "if ($st['ok'] !== false || $st['reason'] !== 'timeout') exit(15); "
+        "echo 'CLI_OK';"
+    )
+    res_cli = subprocess.run([php_exe, "-r", cli_test], cwd=str(ROOT), capture_output=True, text=True)
+    assert res_cli.returncode == 0 and "CLI_OK" in res_cli.stdout, f"PHP CLI unit check failed: {res_cli.stdout} {res_cli.stderr}"
+    print(f"      Passed ({len(php_files)} PHP files linted, static & CLI security checks OK).")
 
 
 def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
@@ -108,6 +144,7 @@ def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
         "/reorder-suggestions.php", "/inventory-view.php", "/employee-view.php",
         "/customer-view.php", "/supplier-view.php", "/sales-view.php",
         "/salesreport.php", "/gstreport.php", "/settings.php", "/logo-file.php",
+        "/audit-log.php", "/change-password.php", "/security-2fa.php",
         "/stockreport.php", "/expiryreport.php",
     ]
     for path in protected:
@@ -522,8 +559,8 @@ def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
     r = ph.post(base_url + "/mainpage1.php", data={"csrf_token": extract_csrf(p.text), "uname": "pharmacist", "pwd": "pharma123", "submit": "1"})
     assert "Pharmacist Dashboard" in r.text
 
-    # Pharmacist blocked from Admin pages (including Settings & GST Report)
-    for admin_only in ["/adminmainpage.php", "/employee-view.php", "/purchase-orders.php", "/salesreport.php", "/gstreport.php", "/settings.php", "/pos1.php", "/inventory-add.php"]:
+    # Pharmacist blocked from Admin pages (including Settings, GST Report, Audit Log & Admin 2FA)
+    for admin_only in ["/adminmainpage.php", "/employee-view.php", "/purchase-orders.php", "/salesreport.php", "/gstreport.php", "/settings.php", "/audit-log.php", "/security-2fa.php", "/pos1.php", "/inventory-add.php"]:
         ra = ph.get(base_url + admin_only, allow_redirects=False)
         assert ra.status_code in (302, 303), f"Pharmacist accessed admin-only {admin_only}!"
 
@@ -572,6 +609,240 @@ def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
         "csrf_token": extract_csrf(p_ph2.text), "redeem_points": "0", "custadd": "1"
     })
     assert "finalized!" in r_ph_fin.text
+
+    # ------------------------------------------------------------------
+    # 6. Audit Trail, Password Policy, Temp Password Reset, Session Timeout & Admin 2FA
+    # ------------------------------------------------------------------
+    print("[6/6] Testing audit trail, password policy, temp reset, session timeout & 2FA...")
+
+    # Trigger medicine price update to verify medicine_update + price_change audit rows
+    p_upd = admin.get(base_url + "/inventory-update.php?id=905")
+    admin.post(base_url + "/inventory-update.php?id=905", data={
+        "csrf_token": extract_csrf(p_upd.text),
+        "medid": "905", "medname": "GST5 Med", "barcode": "8909990009059", "cat": "Tablet",
+        "qty": "49", "sp": "106.00", "mrp": "106.00", "hsn_code": "30049005", "gst_percent": "5",
+        "loc": "Rack G-1", "min_stock": "10", "reorder_qty": "25",
+        "composition": "Test 5%", "contraindications": "", "update": "1",
+    })
+
+    # Verify audit_log rows were created across core actions
+    for expected_action in ["login_success", "login_failed", "logout", "medicine_create", "medicine_update", "price_change", "pos_finalize", "settings_update", "po_status_change", "employee_create"]:
+        cnt = int(sql_scalar(f"SELECT COUNT(*) FROM audit_log WHERE action = '{expected_action}'"))
+        assert cnt >= 1, f"Expected at least 1 audit_log row for action '{expected_action}', found {cnt}!"
+
+    # Admin can open audit-log.php, filter, and export CSV
+    r_aud = admin.get(base_url + "/audit-log.php?action=price_change")
+    assert r_aud.status_code == 200 and "price_change" in r_aud.text and "View Diff" in r_aud.text
+    r_aud_csv = admin.get(base_url + "/audit-log.php?export=csv&action=price_change")
+    assert r_aud_csv.status_code == 200 and "text/csv" in r_aud_csv.headers.get("Content-Type", "")
+    assert "price_change" in r_aud_csv.text
+
+    # Password policy enforcement on change-password.php (Pharmacist temppharm)
+    p_cp = temp_ph.get(base_url + "/change-password.php")
+    assert p_cp.status_code == 200
+    for weak_pwd, expected_err in [
+        ("Ab1", "at least 8 characters"),
+        ("lowercase123", "uppercase"),
+        ("UPPERCASE123", "lowercase"),
+        ("NoDigitsHere", "digit"),
+    ]:
+        r_weak = temp_ph.post(base_url + "/change-password.php", data={
+            "csrf_token": extract_csrf(p_cp.text),
+            "current_password": "legacyPass1",
+            "new_password": weak_pwd,
+            "confirm_password": weak_pwd,
+            "change_password": "1",
+        })
+        assert expected_err in r_weak.text, f"Weak password '{weak_pwd}' was not rejected with '{expected_err}'!"
+        p_cp = r_weak
+
+    # Valid strong password succeeds
+    r_strong = temp_ph.post(base_url + "/change-password.php", data={
+        "csrf_token": extract_csrf(p_cp.text),
+        "current_password": "legacyPass1",
+        "new_password": "StrongPass99",
+        "confirm_password": "StrongPass99",
+        "change_password": "1",
+    })
+    assert "updated successfully" in r_strong.text
+    assert int(sql_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'password_change' AND user_id = 99")) >= 1
+
+    # Admin one-time temporary password reset forces change on next login
+    p_ev = admin.get(base_url + "/employee-view.php")
+    r_rst = admin.post(base_url + "/employee-view.php", data={
+        "csrf_token": extract_csrf(p_ev.text),
+        "emp_id": "99",
+        "reset_temp_password": "1",
+    })
+    assert "One-Time Temporary Password Issued" in r_rst.text
+    m_tmp = re.search(r"<code>temppharm</code>\):\s*<code[^>]*>([^<]+)</code>", r_rst.text)
+    assert m_tmp, "Could not extract one-time temporary password from banner!"
+    temp_pwd_val = m_tmp.group(1).strip()
+
+    forced_ph = requests.Session()
+    p_fl = forced_ph.get(base_url + "/mainpage1.php")
+    r_fl = forced_ph.post(base_url + "/mainpage1.php", data={
+        "csrf_token": extract_csrf(p_fl.text),
+        "uname": "temppharm",
+        "pwd": temp_pwd_val,
+        "submit": "1",
+    })
+    assert "Temporary Password Active" in r_fl.text, "Temp password login did not force change-password.php!"
+    # Trying to bypass to dashboard must redirect back to change-password.php
+    r_bypass = forced_ph.get(base_url + "/pharmmainpage.php", allow_redirects=False)
+    assert r_bypass.status_code in (302, 303) and "change-password.php" in r_bypass.headers.get("Location", "")
+    # Changing to a new strong password unlocks access
+    r_unlock = forced_ph.post(base_url + "/change-password.php", data={
+        "csrf_token": extract_csrf(r_fl.text),
+        "current_password": temp_pwd_val,
+        "new_password": "UnlockedPass2026",
+        "confirm_password": "UnlockedPass2026",
+        "change_password": "1",
+    })
+    assert "Pharmacist Dashboard" in r_unlock.text
+
+    # Session timeout configuration, keepalive ping, and single-active-session enforcement
+    p_set2 = admin.get(base_url + "/settings.php")
+    r_set2 = admin.post(base_url + "/settings.php", data={
+        "csrf_token": extract_csrf(p_set2.text),
+        "pharmacy_name": "Pharmacia Care Center",
+        "pharmacy_address": "101 Health Ave, Mangalore",
+        "pharmacy_phone": "+91 90000 11111",
+        "gstin": "29AABCP1234F1Z5",
+        "dl_no_20": "KA-20-99001",
+        "dl_no_21": "KA-21-99002",
+        "invoice_footer": "Thank you for visiting Pharmacia Care Center!",
+        "currency_symbol": "₹",
+        "low_stock_threshold": "40",
+        "expiry_alert_days": "120",
+        "session_timeout_minutes": "15",
+        "single_active_session": "1",
+        "save_settings": "1",
+    })
+    assert 'data-session-timeout="900"' in r_set2.text
+    r_ka = admin.post(base_url + "/session-keepalive.php", data={"csrf_token": extract_csrf(r_set2.text)})
+    assert r_ka.status_code == 200 and r_ka.json().get("timeout_seconds") == 900
+    r_ka_anon = anon.post(base_url + "/session-keepalive.php", data={"csrf_token": "x"})
+    assert r_ka_anon.status_code == 401
+
+    # Single active session: second login as temppharm revokes forced_ph
+    second_ph = requests.Session()
+    p_s2 = second_ph.get(base_url + "/mainpage1.php")
+    r_s2 = second_ph.post(base_url + "/mainpage1.php", data={
+        "csrf_token": extract_csrf(p_s2.text),
+        "uname": "temppharm",
+        "pwd": "UnlockedPass2026",
+        "submit": "1",
+    })
+    assert "Pharmacist Dashboard" in r_s2.text
+    r_kicked = forced_ph.get(base_url + "/pharmmainpage.php", allow_redirects=False)
+    assert r_kicked.status_code in (302, 303) and "mainpage1.php" in r_kicked.headers.get("Location", ""), "Single-active-session did not revoke prior session!"
+
+    # Restore default timeout=20, single_active_session=0
+    p_set3 = admin.get(base_url + "/settings.php")
+    admin.post(base_url + "/settings.php", data={
+        "csrf_token": extract_csrf(p_set3.text),
+        "pharmacy_name": "Pharmacia Care Center",
+        "pharmacy_address": "101 Health Ave, Mangalore",
+        "pharmacy_phone": "+91 90000 11111",
+        "gstin": "29AABCP1234F1Z5",
+        "dl_no_20": "KA-20-99001",
+        "dl_no_21": "KA-21-99002",
+        "invoice_footer": "Thank you for visiting Pharmacia Care Center!",
+        "currency_symbol": "₹",
+        "low_stock_threshold": "40",
+        "expiry_alert_days": "120",
+        "session_timeout_minutes": "20",
+        "save_settings": "1",
+    })
+
+    # Admin TOTP 2FA (RFC 6238): setup, wrong code fails, valid code & backup code succeed, disable
+    p_2fa = admin.get(base_url + "/security-2fa.php")
+    assert p_2fa.status_code == 200 and "otpauth://totp/" in p_2fa.text
+    m_sec = re.search(r'data-totp-secret="([A-Z2-7]+)"', p_2fa.text)
+    assert m_sec, "TOTP secret not rendered on security-2fa.php"
+    totp_secret = m_sec.group(1)
+
+    # Wrong code during setup must fail
+    wrong_setup = "000000" if totp_rfc6238(totp_secret) != "000000" else "999999"
+    r_2fa_bad = admin.post(base_url + "/security-2fa.php", data={
+        "csrf_token": extract_csrf(p_2fa.text),
+        "totp_code": wrong_setup,
+        "current_password": "admin123",
+        "enable_2fa": "1",
+    })
+    assert "Invalid 6-digit verification code" in r_2fa_bad.text
+
+    # Valid RFC 6238 code enables 2FA and returns 8 backup codes
+    r_2fa_ok = admin.post(base_url + "/security-2fa.php", data={
+        "csrf_token": extract_csrf(r_2fa_bad.text),
+        "totp_code": totp_rfc6238(totp_secret),
+        "current_password": "admin123",
+        "enable_2fa": "1",
+    })
+    assert "Save Your 8 Single-Use Backup Codes" in r_2fa_ok.text
+    backup_codes = re.findall(r'class="backup-code-chip">([A-Z0-9]{4}-[A-Z0-9]{4})</code>', r_2fa_ok.text)
+    assert len(backup_codes) == 8, f"Expected 8 backup codes, got {len(backup_codes)}"
+
+    # Fresh Admin login with 2FA enabled
+    admin2fa = requests.Session()
+    p_a1 = admin2fa.get(base_url + "/mainpage.php")
+    r_a1 = admin2fa.post(base_url + "/mainpage.php", data={
+        "csrf_token": extract_csrf(p_a1.text),
+        "uname": "admin",
+        "pwd": "admin123",
+        "submit": "1",
+    })
+    assert "Two-Factor Verification" in r_a1.text
+    # Cannot access dashboard before passing 2FA
+    r_pre2fa = admin2fa.get(base_url + "/adminmainpage.php", allow_redirects=False)
+    assert r_pre2fa.status_code in (302, 303), "Admin bypassed 2FA verification!"
+
+    # Wrong 2FA code MUST fail
+    wrong_login = "000000" if totp_rfc6238(totp_secret) != "000000" else "999999"
+    r_2fa_fail = admin2fa.post(base_url + "/mainpage.php", data={
+        "csrf_token": extract_csrf(r_a1.text),
+        "totp_code": wrong_login,
+        "verify_2fa": "1",
+    })
+    assert "Invalid verification code" in r_2fa_fail.text
+    r_still_blocked = admin2fa.get(base_url + "/adminmainpage.php", allow_redirects=False)
+    assert r_still_blocked.status_code in (302, 303), "Wrong 2FA code granted access!"
+
+    # Valid TOTP code grants access
+    r_2fa_pass = admin2fa.post(base_url + "/mainpage.php", data={
+        "csrf_token": extract_csrf(r_2fa_fail.text),
+        "totp_code": totp_rfc6238(totp_secret),
+        "verify_2fa": "1",
+    })
+    assert "Admin Dashboard" in r_2fa_pass.text
+
+    # Backup code login consumes 1 code (leaving 7/8)
+    admin_bk = requests.Session()
+    p_bk1 = admin_bk.get(base_url + "/mainpage.php")
+    r_bk1 = admin_bk.post(base_url + "/mainpage.php", data={
+        "csrf_token": extract_csrf(p_bk1.text),
+        "uname": "admin",
+        "pwd": "admin123",
+        "submit": "1",
+    })
+    r_bk2 = admin_bk.post(base_url + "/mainpage.php", data={
+        "csrf_token": extract_csrf(r_bk1.text),
+        "totp_code": backup_codes[0],
+        "verify_2fa": "1",
+    })
+    assert "Admin Dashboard" in r_bk2.text
+    p_2fa_status = admin_bk.get(base_url + "/security-2fa.php")
+    assert "7 / 8 backup codes left" in p_2fa_status.text
+
+    # Disable 2FA cleanly so demo account remains password-only
+    r_dis = admin_bk.post(base_url + "/security-2fa.php", data={
+        "csrf_token": extract_csrf(p_2fa_status.text),
+        "totp_code": totp_rfc6238(totp_secret),
+        "current_password": "admin123",
+        "disable_2fa": "1",
+    })
+    assert "disabled" in r_dis.text.lower()
 
     print("ALL SECURITY & INTEGRATION TESTS PASSED!")
 

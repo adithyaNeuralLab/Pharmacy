@@ -43,6 +43,14 @@ if ($isAdmin && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 $upd->close();
 
                 $conn->commit();
+                audit_log('stock_adjust', 'med_batch', $batchNo, null, [
+                    'med_id' => $medId,
+                    'batch_no' => $batchNo,
+                    'delta' => $qty,
+                    'exp_date' => $expDate,
+                    'unit_cost' => $unitCost,
+                    'source' => 'batch_add',
+                ], $conn);
                 $conn->close();
                 redirect_with_flash('batches.php', 'success', 'Batch "' . $batchNo . '" added and stock updated.');
             } catch (Throwable $e) {
@@ -78,6 +86,12 @@ if ($isAdmin && $_SERVER['REQUEST_METHOD'] === 'POST') {
                     $upd->close();
 
                     $conn->commit();
+                    audit_log('stock_adjust', 'med_batch', (string)$bRow['batch_no'], [
+                        'batch_id' => $bid,
+                        'med_id' => $bMed,
+                        'batch_no' => $bRow['batch_no'],
+                        'batch_qty' => $bQty,
+                    ], ['delta' => -$bQty, 'source' => 'batch_delete'], $conn);
                     $conn->close();
                     redirect_with_flash('batches.php', 'success', 'Batch "' . $bRow['batch_no'] . '" removed and stock adjusted.');
                 }

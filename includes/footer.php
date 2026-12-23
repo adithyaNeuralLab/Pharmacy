@@ -49,6 +49,30 @@
     </div>
   </dialog>
 
+  <!-- Session Inactivity Timeout Warning Dialog (Shown 1 Minute Before Logout) -->
+  <?php $footerLogoutHref = (string)($GLOBALS['PHARMACIA_LOGOUT_HREF'] ?? (($_SESSION['role'] ?? '') === 'pharmacist' ? 'logout1.php' : 'logout.php')); ?>
+  <dialog id="session-timeout-dialog" class="modal-dialog" aria-labelledby="session-timeout-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <span class="modal-icon-danger"><?= icon('clock', 22) ?></span>
+        <div>
+          <h2 id="session-timeout-title" class="modal-title">Session Expiring Soon</h2>
+          <p class="modal-desc">
+            You have been inactive. For security, you will be automatically signed out in
+            <strong id="session-timeout-countdown">60</strong> seconds.
+          </p>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <form method="post" action="<?= e($footerLogoutHref) ?>" id="session-logout-form" style="display:inline;">
+          <?= csrf_field() ?>
+          <button type="submit" class="btn btn-secondary">Sign Out Now</button>
+        </form>
+        <button type="button" class="btn btn-primary" id="session-stay-btn" autofocus>Stay Signed In</button>
+      </div>
+    </div>
+  </dialog>
+
   <div id="table-live-status" class="visually-hidden" role="status" aria-live="polite"></div>
 
   <script src="assets/js/app.js" defer></script>

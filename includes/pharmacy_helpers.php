@@ -28,6 +28,8 @@ function default_pharmacy_settings(): array
         'currency_symbol' => '₹',
         'low_stock_threshold' => '50',
         'expiry_alert_days' => '180',
+        'session_timeout_minutes' => '20',
+        'single_active_session' => '0',
     ];
 }
 
@@ -299,13 +301,190 @@ function ensure_sales_gst_and_payments_schema(mysqli $conn): void
 }
 
 /**
- * Run all idempotent v2.1 schema checks in one call.
+ * Ensure `audit_log` table and extra security columns on `admin`/`emplogin` exist (safe idempotent upgrade).
+ */
+function ensure_audit_and_security_schema(mysqli $conn): void
+{
+    if (!empty($_SESSION['schema_audit_security_ok'])) {
+        return;
+    }
+    try {
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `audit_log` (
+              `id` BIGINT NOT NULL AUTO_INCREMENT,
+              `user_id` INT DEFAULT NULL,
+              `role` VARCHAR(20) NOT NULL DEFAULT 'guest',
+              `action` VARCHAR(64) NOT NULL,
+              `entity_type` VARCHAR(50) NOT NULL,
+              `entity_id` VARCHAR(64) DEFAULT NULL,
+              `old_value` JSON DEFAULT NULL,
+              `new_value` JSON DEFAULT NULL,
+              `ip` VARCHAR(45) NOT NULL DEFAULT '',
+              `user_agent` VARCHAR(255) NOT NULL DEFAULT '',
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`id`),
+              KEY `idx_audit_created` (`created_at`),
+              KEY `idx_audit_user` (`user_id`, `role`),
+              KEY `idx_audit_action` (`action`),
+              KEY `idx_audit_entity` (`entity_type`, `entity_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $adminCols = [];
+        $resA = $conn->query('SHOW COLUMNS FROM `admin`');
+        if ($resA) {
+            while ($row = $resA->fetch_assoc()) {
+                $adminCols[$row['Field']] = true;
+            }
+            $resA->free();
+        }
+        $adminAlters = [
+            'must_change_password' => 'ADD COLUMN `must_change_password` TINYINT(1) NOT NULL DEFAULT 0 AFTER `a_password`',
+            'session_token' => 'ADD COLUMN `session_token` VARCHAR(64) DEFAULT NULL AFTER `must_change_password`',
+            'totp_secret' => 'ADD COLUMN `totp_secret` VARCHAR(64) DEFAULT NULL AFTER `session_token`',
+            'totp_enabled' => 'ADD COLUMN `totp_enabled` TINYINT(1) NOT NULL DEFAULT 0 AFTER `totp_secret`',
+            'totp_backup_codes' => 'ADD COLUMN `totp_backup_codes` TEXT DEFAULT NULL AFTER `totp_enabled`',
+        ];
+        foreach ($adminAlters as $col => $clause) {
+            if (!isset($adminCols[$col])) {
+                $conn->query('ALTER TABLE `admin` ' . $clause);
+            }
+        }
+
+        $empCols = [];
+        $resE = $conn->query('SHOW COLUMNS FROM `emplogin`');
+        if ($resE) {
+            while ($row = $resE->fetch_assoc()) {
+                $empCols[$row['Field']] = true;
+            }
+            $resE->free();
+        }
+        $empAlters = [
+            'must_change_password' => 'ADD COLUMN `must_change_password` TINYINT(1) NOT NULL DEFAULT 0 AFTER `e_pass`',
+            'session_token' => 'ADD COLUMN `session_token` VARCHAR(64) DEFAULT NULL AFTER `must_change_password`',
+        ];
+        foreach ($empAlters as $col => $clause) {
+            if (!isset($empCols[$col])) {
+                $conn->query('ALTER TABLE `emplogin` ' . $clause);
+            }
+        }
+
+        // Seed new security settings keys idempotently on existing installs
+        $stmtSet = $conn->prepare('INSERT IGNORE INTO `settings` (`setting_key`, `setting_value`) VALUES (?, ?)');
+        if ($stmtSet) {
+            foreach (['session_timeout_minutes' => '20', 'single_active_session' => '0'] as $k => $v) {
+                $stmtSet->bind_param('ss', $k, $v);
+                $stmtSet->execute();
+            }
+            $stmtSet->close();
+        }
+
+        $_SESSION['schema_audit_security_ok'] = true;
+    } catch (Throwable $e) {
+        // Ignore if permissions prohibit DDL.
+    }
+}
+
+/**
+ * Run all idempotent v2.1 / v2.2 schema checks in one call.
  */
 function ensure_pharmacy_upgrade_schema(mysqli $conn): void
 {
     ensure_settings_table($conn);
     ensure_meds_gst_columns($conn);
     ensure_sales_gst_and_payments_schema($conn);
+    ensure_audit_and_security_schema($conn);
+}
+
+/**
+ * Recursively redact sensitive credential keys before storing JSON in audit_log.
+ */
+function audit_sanitize_payload($data)
+{
+    if (!is_array($data)) {
+        return $data;
+    }
+    $sensitive = [
+        'password', 'a_password', 'e_pass', 'pwd', 'new_password', 'current_password',
+        'confirm_password', 'totp_secret', 'totp_backup_codes', 'session_token', 'csrf_token',
+    ];
+    $out = [];
+    foreach ($data as $k => $v) {
+        $lk = strtolower((string)$k);
+        if (in_array($lk, $sensitive, true)) {
+            $out[$k] = '[REDACTED]';
+        } elseif (is_array($v)) {
+            $out[$k] = audit_sanitize_payload($v);
+        } else {
+            $out[$k] = $v;
+        }
+    }
+    return $out;
+}
+
+/**
+ * Append a structured event to `audit_log` with JSON old/new snapshots, IP, and User-Agent.
+ */
+function audit_log(
+    string $action,
+    string $entity,
+    $id = null,
+    $old = null,
+    $new = null,
+    ?mysqli $conn = null,
+    ?array $actorOverride = null
+): void {
+    $db = $conn ?? ($GLOBALS['conn'] ?? null);
+    if (!($db instanceof mysqli)) {
+        return;
+    }
+    try {
+        ensure_audit_and_security_schema($db);
+
+        if ($actorOverride !== null) {
+            $userId = isset($actorOverride['user_id']) && $actorOverride['user_id'] !== null ? (int)$actorOverride['user_id'] : null;
+            $role = (string)($actorOverride['role'] ?? 'guest');
+        } else {
+            $sessRole = (string)($_SESSION['role'] ?? '');
+            if ($sessRole === 'admin') {
+                $userId = (int)($_SESSION['admin_id'] ?? 1);
+                $role = 'admin';
+            } elseif ($sessRole === 'pharmacist') {
+                $userId = (int)($_SESSION['user'] ?? 0);
+                $role = 'pharmacist';
+            } else {
+                $userId = null;
+                $role = 'guest';
+            }
+        }
+
+        $entityIdStr = ($id !== null && $id !== '') ? substr((string)$id, 0, 64) : null;
+        $oldJson = $old !== null ? json_encode(audit_sanitize_payload($old), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) : null;
+        $newJson = $new !== null ? json_encode(audit_sanitize_payload($new), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) : null;
+        if ($oldJson === false) {
+            $oldJson = null;
+        }
+        if ($newJson === false) {
+            $newJson = null;
+        }
+
+        $ip = function_exists('get_client_ip') ? get_client_ip() : substr((string)($_SERVER['REMOTE_ADDR'] ?? ''), 0, 45);
+        $ua = substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 255);
+        $act = substr(trim($action), 0, 64);
+        $ent = substr(trim($entity), 0, 50);
+
+        $stmt = $db->prepare(
+            'INSERT INTO `audit_log` (`user_id`, `role`, `action`, `entity_type`, `entity_id`, `old_value`, `new_value`, `ip`, `user_agent`)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        );
+        if ($stmt) {
+            $stmt->bind_param('issssssss', $userId, $role, $act, $ent, $entityIdStr, $oldJson, $newJson, $ip, $ua);
+            $stmt->execute();
+            $stmt->close();
+        }
+    } catch (Throwable $e) {
+        // Never disrupt business operations if audit logging encounters a transient DB issue.
+    }
 }
 
 /**

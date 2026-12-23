@@ -10,6 +10,7 @@ CREATE DATABASE IF NOT EXISTS `pharmacy`
 USE `pharmacy`;
 
 SET FOREIGN_KEY_CHECKS = 0;
+DROP TABLE IF EXISTS `audit_log`;
 DROP TABLE IF EXISTS `sales_payments`;
 DROP TABLE IF EXISTS `settings`;
 DROP TABLE IF EXISTS `loyalty_transactions`;
@@ -66,6 +67,11 @@ CREATE TABLE `admin` (
   `id` INT NOT NULL,
   `a_username` VARCHAR(50) NOT NULL,
   `a_password` VARCHAR(255) NOT NULL,
+  `must_change_password` TINYINT(1) NOT NULL DEFAULT 0,
+  `session_token` VARCHAR(64) DEFAULT NULL,
+  `totp_secret` VARCHAR(64) DEFAULT NULL,
+  `totp_enabled` TINYINT(1) NOT NULL DEFAULT 0,
+  `totp_backup_codes` TEXT DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_admin_username` (`a_username`),
   CONSTRAINT `fk_admin_employee` FOREIGN KEY (`id`) REFERENCES `employee` (`e_id`)
@@ -79,6 +85,8 @@ CREATE TABLE `emplogin` (
   `e_id` INT NOT NULL,
   `e_username` VARCHAR(50) NOT NULL,
   `e_pass` VARCHAR(255) NOT NULL,
+  `must_change_password` TINYINT(1) NOT NULL DEFAULT 0,
+  `session_token` VARCHAR(64) DEFAULT NULL,
   PRIMARY KEY (`e_id`),
   UNIQUE KEY `uq_emp_username` (`e_username`),
   CONSTRAINT `fk_emplogin_employee` FOREIGN KEY (`e_id`) REFERENCES `employee` (`e_id`)
@@ -372,6 +380,28 @@ CREATE TABLE `loyalty_transactions` (
     ON DELETE SET NULL ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- ----------------------------------------------------------------------------
+-- 15. Security & Activity Audit Trail
+-- ----------------------------------------------------------------------------
+CREATE TABLE `audit_log` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `user_id` INT DEFAULT NULL,
+  `role` VARCHAR(20) NOT NULL DEFAULT 'guest',
+  `action` VARCHAR(64) NOT NULL,
+  `entity_type` VARCHAR(50) NOT NULL,
+  `entity_id` VARCHAR(64) DEFAULT NULL,
+  `old_value` JSON DEFAULT NULL,
+  `new_value` JSON DEFAULT NULL,
+  `ip` VARCHAR(45) NOT NULL DEFAULT '',
+  `user_agent` VARCHAR(255) NOT NULL DEFAULT '',
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_audit_created` (`created_at`),
+  KEY `idx_audit_user` (`user_id`, `role`),
+  KEY `idx_audit_action` (`action`),
+  KEY `idx_audit_entity` (`entity_type`, `entity_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- ============================================================================
 -- Triggers
 -- ============================================================================
@@ -632,7 +662,9 @@ INSERT INTO `settings` (`setting_key`, `setting_value`) VALUES
 ('invoice_footer', 'Thank you for choosing Pharmacia. Medicines once sold will not be taken back without original invoice. Get well soon!'),
 ('currency_symbol', '₹'),
 ('low_stock_threshold', '50'),
-('expiry_alert_days', '180');
+('expiry_alert_days', '180'),
+('session_timeout_minutes', '20'),
+('single_active_session', '0');
 
 INSERT INTO `employee` (`e_id`, `e_fname`, `e_lname`, `bdate`, `e_age`, `e_sex`, `e_type`, `e_jdate`, `e_sal`, `e_phno`, `e_mail`, `e_add`) VALUES
 (1, 'Admin', 'Manager', '1990-05-14', 35, 'Male', 'Manager', '2021-01-10', 65000.00, '9876500001', 'admin@pharmacia.local', 'Main Pharmacy Block, Puttur'),

@@ -26,6 +26,7 @@ document.addEventListener('DOMContentLoaded', () => {
   initDeleteDialogs();
   initFormValidation();
   initBarcodeTools();
+  initSessionTimeoutMonitor();
 });
 
 function initThemeToggle() {
@@ -486,4 +487,94 @@ function initBarcodeTools() {
       }
     });
   });
+}
+
+function initSessionTimeoutMonitor() {
+  const timeoutSec = parseInt(document.body?.dataset?.sessionTimeout || '0', 10);
+  const dialog = document.getElementById('session-timeout-dialog');
+  const countdownEl = document.getElementById('session-timeout-countdown');
+  const stayBtn = document.getElementById('session-stay-btn');
+  const logoutForm = document.getElementById('session-logout-form');
+  const csrfToken = document.body?.dataset?.csrfToken || '';
+  if (!timeoutSec || timeoutSec < 60 || !dialog) return;
+
+  const warningLeadSec = 60;
+  let expiresAt = Date.now() + timeoutSec * 1000;
+  let lastPingAt = Date.now();
+  let warningOpen = false;
+  let loggingOut = false;
+
+  const triggerAutoLogout = () => {
+    if (loggingOut) return;
+    loggingOut = true;
+    if (logoutForm) {
+      logoutForm.submit();
+    } else {
+      window.location.href = document.body?.dataset?.logoutUrl || 'mainpage.php';
+    }
+  };
+
+  const keepAlive = async () => {
+    try {
+      const fd = new FormData();
+      fd.append('csrf_token', csrfToken);
+      const res = await fetch('session-keepalive.php', {
+        method: 'POST',
+        body: fd,
+        credentials: 'same-origin',
+      });
+      if (res.status === 401) {
+        triggerAutoLogout();
+        return false;
+      }
+      const data = await res.json();
+      if (data && data.ok) {
+        const nextSec = parseInt(data.timeout_seconds || timeoutSec, 10) || timeoutSec;
+        expiresAt = Date.now() + nextSec * 1000;
+        lastPingAt = Date.now();
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  };
+
+  // Lightly keep session alive during active user interaction (at most once every 2 minutes)
+  const onUserActivity = () => {
+    if (warningOpen || loggingOut) return;
+    const now = Date.now();
+    if (now - lastPingAt > 120000) {
+      lastPingAt = now;
+      keepAlive();
+    }
+  };
+
+  ['click', 'keydown', 'scroll'].forEach((evt) => {
+    document.addEventListener(evt, onUserActivity, { passive: true });
+  });
+
+  if (stayBtn) {
+    stayBtn.addEventListener('click', async () => {
+      const ok = await keepAlive();
+      if (ok && dialog.open) {
+        warningOpen = false;
+        dialog.close();
+      }
+    });
+  }
+
+  setInterval(() => {
+    if (loggingOut) return;
+    const remainingSec = Math.ceil((expiresAt - Date.now()) / 1000);
+    if (remainingSec <= 0) {
+      triggerAutoLogout();
+      return;
+    }
+    if (remainingSec <= warningLeadSec) {
+      if (countdownEl) countdownEl.textContent = String(remainingSec);
+      if (!warningOpen && !dialog.open) {
+        warningOpen = true;
+        dialog.showModal();
+      }
+    }
+  }, 1000);
 }

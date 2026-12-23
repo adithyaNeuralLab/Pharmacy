@@ -34,12 +34,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         try {
             save_pharmacy_settings($conn, ['logo_path' => '']);
             remove_stored_logo_file($oldLogo);
+            audit_log('settings_update', 'settings', 'pharmacy', ['logo_path' => $oldLogo], ['logo_path' => ''], $conn);
             $conn->close();
             redirect_with_flash('settings.php', 'success', 'Pharmacy logo removed.');
         } catch (Throwable $e) {
             $error = 'Could not remove pharmacy logo.';
         }
     } elseif (isset($_POST['save_settings'])) {
+        $oldSettingsSnapshot = $settings;
         $pharmacyName = trim((string)($_POST['pharmacy_name'] ?? ''));
         $pharmacyAddress = trim((string)($_POST['pharmacy_address'] ?? ''));
         $pharmacyPhone = trim((string)($_POST['pharmacy_phone'] ?? ''));
@@ -50,6 +52,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $currencySymbol = trim((string)($_POST['currency_symbol'] ?? '₹'));
         $lowStockThreshold = (int)($_POST['low_stock_threshold'] ?? 50);
         $expiryAlertDays = (int)($_POST['expiry_alert_days'] ?? 180);
+        $sessionTimeoutMinutes = (int)($_POST['session_timeout_minutes'] ?? ($settings['session_timeout_minutes'] ?? 20));
+        $singleActiveSession = isset($_POST['single_active_session']) ? '1' : '0';
 
         // Preserve user input in form on validation failure
         $settings['pharmacy_name'] = $pharmacyName;
@@ -62,6 +66,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $settings['currency_symbol'] = $currencySymbol;
         $settings['low_stock_threshold'] = (string)$lowStockThreshold;
         $settings['expiry_alert_days'] = (string)$expiryAlertDays;
+        $settings['session_timeout_minutes'] = (string)$sessionTimeoutMinutes;
+        $settings['single_active_session'] = $singleActiveSession;
 
         if ($pharmacyName === '' || mb_strlen($pharmacyName) > 120) {
             $error = 'Pharmacy Name is required and must be 120 characters or fewer.';
@@ -73,9 +79,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $error = 'Low-stock default threshold must be between 1 and 10,000 units.';
         } elseif ($expiryAlertDays < 1 || $expiryAlertDays > 3650) {
             $error = 'Expiry-alert days must be between 1 and 3,650 days.';
+        } elseif ($sessionTimeoutMinutes < 1 || $sessionTimeoutMinutes > 480) {
+            $error = 'Session inactivity timeout must be between 1 and 480 minutes.';
         } else {
             $newLogoPath = null;
-            $oldLogoPath = (string)($settings['logo_path'] ?? '');
+            $oldLogoPath = (string)($oldSettingsSnapshot['logo_path'] ?? '');
             try {
                 if (isset($_FILES['pharmacy_logo']) && ($_FILES['pharmacy_logo']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE) {
                     $newLogoPath = save_logo_upload($_FILES['pharmacy_logo']);
@@ -92,12 +100,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'currency_symbol' => $currencySymbol,
                     'low_stock_threshold' => (string)$lowStockThreshold,
                     'expiry_alert_days' => (string)$expiryAlertDays,
+                    'session_timeout_minutes' => (string)$sessionTimeoutMinutes,
+                    'single_active_session' => $singleActiveSession,
                 ];
                 if ($newLogoPath !== null) {
                     $toSave['logo_path'] = $newLogoPath;
                 }
 
                 save_pharmacy_settings($conn, $toSave);
+                $_SESSION['session_timeout_seconds'] = $sessionTimeoutMinutes * 60;
+
+                $newSettingsSnapshot = array_merge($oldSettingsSnapshot, $toSave);
+                audit_log('settings_update', 'settings', 'pharmacy', $oldSettingsSnapshot, $newSettingsSnapshot, $conn);
 
                 if ($newLogoPath !== null && $oldLogoPath !== '' && $oldLogoPath !== $newLogoPath) {
                     remove_stored_logo_file($oldLogoPath);
@@ -186,6 +200,20 @@ render_page_start('Pharmacy Settings', 'admin', (string)$_SESSION['user'], 'Conf
           <label for="expiry_alert_days">Expiry-Alert Window (Days) <span class="req" aria-hidden="true">*</span></label>
           <input type="number" id="expiry_alert_days" name="expiry_alert_days" min="1" max="3650" value="<?= e($settings['expiry_alert_days']) ?>" required>
           <span class="field-hint">Number of days ahead to flag expiring stock batches (default: 180).</span>
+        </div>
+
+        <div class="form-field">
+          <label for="session_timeout_minutes">Session Inactivity Timeout (Minutes) <span class="req" aria-hidden="true">*</span></label>
+          <input type="number" id="session_timeout_minutes" name="session_timeout_minutes" min="1" max="480" value="<?= e($settings['session_timeout_minutes'] ?? '20') ?>" required>
+          <span class="field-hint">Auto-logout after inactivity with a 1-minute warning dialog (default: 20 min).</span>
+        </div>
+
+        <div class="form-field">
+          <label class="checkbox-inline" for="single_active_session" style="margin-block-start: 1.35rem;">
+            <input type="checkbox" id="single_active_session" name="single_active_session" value="1"<?= ($settings['single_active_session'] ?? '0') === '1' ? ' checked' : '' ?>>
+            <span>Enforce Single Active Session per User</span>
+          </label>
+          <span class="field-hint">Signing in from another browser automatically signs out previous sessions.</span>
         </div>
 
         <div class="form-field span-full">

@@ -2,6 +2,7 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_admin();
 
@@ -28,6 +29,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['create_po'])) {
             if ($stmt->execute()) {
                 $newPoId = (int)$conn->insert_id;
                 $stmt->close();
+                audit_log('po_create', 'purchase_order', (string)$newPoId, null, [
+                    'sup_id' => $supId,
+                    'order_date' => $orderDate,
+                    'expected_date' => $expParam,
+                    'status' => 'Draft',
+                ], $conn);
                 $conn->close();
                 redirect_with_flash('po-view.php?id=' . $newPoId, 'success', 'Purchase Order #' . $newPoId . ' created. Add medicines below.');
             } else {

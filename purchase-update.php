@@ -2,6 +2,7 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_admin();
 
@@ -29,10 +30,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
         } elseif ($edate <= $mdate) {
             $error = 'Expiry date must be later than manufacturing date.';
         } else {
+            $oldPur = null;
+            $stmtOld = $conn->prepare('SELECT p_qty, p_cost, pur_date, mfg_date, exp_date FROM purchase WHERE p_id = ? AND sup_id = ? AND med_id = ? LIMIT 1');
+            if ($stmtOld) {
+                $stmtOld->bind_param('iii', $pid, $sid, $mid);
+                $stmtOld->execute();
+                $oldPur = $stmtOld->get_result()->fetch_assoc();
+                $stmtOld->close();
+            }
             $stmt = $conn->prepare('UPDATE purchase SET p_cost = ?, p_qty = ?, pur_date = ?, mfg_date = ?, exp_date = ? WHERE p_id = ? AND sup_id = ? AND med_id = ?');
             $stmt->bind_param('disssiii', $cost, $qty, $pdate, $mdate, $edate, $pid, $sid, $mid);
             if ($stmt->execute()) {
                 $stmt->close();
+                audit_log('stock_adjust', 'purchase', (string)$pid, $oldPur, [
+                    'p_qty' => $qty,
+                    'p_cost' => $cost,
+                    'pur_date' => $pdate,
+                    'mfg_date' => $mdate,
+                    'exp_date' => $edate,
+                    'delta' => $oldPur ? ($qty - (int)$oldPur['p_qty']) : 0,
+                    'source' => 'purchase_update',
+                ], $conn);
                 $conn->close();
                 redirect_with_flash('purchase-view.php', 'success', 'Purchase #' . $pid . ' updated successfully.');
             } else {

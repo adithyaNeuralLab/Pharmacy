@@ -49,10 +49,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $stmt->execute();
             $affected = $stmt->affected_rows;
             $stmt->close();
-            $conn->close();
             if ($affected > 0) {
+                $auditAct = $action === 'Verified' ? 'rx_verify' : 'rx_reject';
+                audit_log($auditAct, 'prescription', (string)$rxId, ['status' => 'Pending'], ['status' => $action, 'verified_by' => $verifier], $conn);
+                $conn->close();
                 redirect_with_flash('prescriptions.php', 'success', 'Prescription #' . $rxId . ' marked as ' . $action . '.');
             }
+            $conn->close();
             redirect_with_flash('prescriptions.php', 'warning', 'Prescription #' . $rxId . ' is no longer pending.');
         }
     }
