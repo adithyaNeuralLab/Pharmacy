@@ -5,6 +5,7 @@ require_once __DIR__ . '/includes/layout.php';
 require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 $auth = require_authenticated($conn);
+ensure_pharmacy_upgrade_schema($conn);
 $isAdmin = $auth['is_admin'];
 
 $error = '';
@@ -104,7 +105,7 @@ if ($isAdmin && $_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 $batches = [];
-$sql = 'SELECT b.batch_id, b.med_id, m.med_name, m.location_rack, b.sup_id, s.sup_name,
+$sql = 'SELECT b.batch_id, b.med_id, m.med_name, m.location_rack, m.drug_schedule, m.requires_rx, b.sup_id, s.sup_name,
                b.batch_no, b.mfg_date, b.exp_date, b.batch_qty, b.unit_cost
         FROM med_batches b
         INNER JOIN meds m ON m.med_id = b.med_id
@@ -303,6 +304,7 @@ render_page_start(
               <td><code><?= e($b['batch_no']) ?></code></td>
               <td>
                 <strong><?= e($b['med_name']) ?></strong>
+                <?= drug_schedule_badge_html((string)($b['drug_schedule'] ?? 'OTC'), (int)($b['requires_rx'] ?? 0) === 1) ?>
                 <div class="field-hint"><?= e($b['location_rack']) ?></div>
               </td>
               <td><?= e($b['sup_name'] ?: 'Direct / Opening') ?></td>

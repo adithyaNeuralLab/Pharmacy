@@ -287,7 +287,7 @@ if ($rRes = $conn->query("SELECT rx_id, c_id, doctor_name, rx_date FROM prescrip
 }
 
 $meds = [];
-if ($mRes = $conn->query('SELECT med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, composition, contraindications, requires_rx FROM meds ORDER BY med_name ASC')) {
+if ($mRes = $conn->query("SELECT med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, composition, contraindications, COALESCE(drug_schedule, 'OTC') AS drug_schedule, requires_rx FROM meds ORDER BY med_name ASC")) {
     while ($m = $mRes->fetch_assoc()) {
         $meds[] = $m;
     }
@@ -305,16 +305,19 @@ if (isset($_POST['search']) && !empty($_POST['med'])) {
     }
 }
 
-// Active order info + line items + interactions
+// Active order info + line items + interactions + controlled-drug checks
 $activeSale = null;
 $orderItems = [];
 $orderInteractions = [];
 $hasRxMed = false;
+$hasControlledMed = false;
 if ($sid > 0) {
     $stmtSale = $conn->prepare(
-        "SELECT s.sale_id, s.c_id, s.rx_id, s.status, CONCAT(c.c_fname, ' ', c.c_lname) AS customer_name, c.loyalty_points, s.s_date, s.total_amt
+        "SELECT s.sale_id, s.c_id, s.rx_id, s.status, rx.status AS rx_status,
+                CONCAT(c.c_fname, ' ', c.c_lname) AS customer_name, c.loyalty_points, s.s_date, s.total_amt
          FROM sales s
          LEFT JOIN customer c ON c.c_id = s.c_id
+         LEFT JOIN prescriptions rx ON rx.rx_id = s.rx_id
          WHERE s.sale_id = ? LIMIT 1"
     );
     $stmtSale->bind_param('i', $sid);
@@ -326,6 +329,7 @@ if ($sid > 0) {
         $_SESSION['active_admin_sale_id'] = $sid;
         $stmtItems = $conn->prepare(
             "SELECT si.med_id, m.med_name, m.med_price,
+                    COALESCE(m.drug_schedule, 'OTC') AS drug_schedule,
                     COALESCE(NULLIF(si.unit_price, 0), m.med_price) AS unit_price,
                     COALESCE(NULLIF(si.mrp, 0), NULLIF(m.mrp, 0), m.med_price) AS mrp,
                     COALESCE(NULLIF(si.hsn_code, ''), m.hsn_code, '') AS hsn_code,
@@ -340,8 +344,12 @@ if ($sid > 0) {
         $stmtItems->execute();
         $resItems = $stmtItems->get_result();
         while ($it = $resItems->fetch_assoc()) {
-            if ((int)$it['requires_rx'] === 1) {
+            $sched = normalize_drug_schedule($it['drug_schedule'] ?? 'OTC');
+            if ((int)$it['requires_rx'] === 1 || is_rx_required_schedule($sched)) {
                 $hasRxMed = true;
+            }
+            if (is_controlled_register_schedule($sched)) {
+                $hasControlledMed = true;
             }
             $orderItems[] = $it;
         }
@@ -464,10 +472,11 @@ render_page_start('Point of Sale', 'admin', (string)$_SESSION['user'], 'Barcode 
                       data-batch="<?= e($batchLabel) ?>"
                       data-comp="<?= e($m['composition'] ?? '') ?>"
                       data-contra="<?= e($m['contraindications'] ?? '') ?>"
+                      data-schedule="<?= e($m['drug_schedule'] ?? 'OTC') ?>"
                       data-rx="<?= (int)$m['requires_rx'] ?>"
                       <?= $avail <= 0 ? 'disabled' : '' ?>
                       <?= ($selectedMed && (int)$selectedMed['med_id'] === (int)$m['med_id']) ? ' selected' : '' ?>>
-                <?= e($m['med_name']) ?> &mdash; <?= $avail <= 0 ? 'Out of stock' : ($avail . ' avail • ' . format_currency($m['med_price']) . ' (GST ' . rtrim(rtrim(number_format((float)($m['gst_percent'] ?? 12), 2), '0'), '.') . '%)') ?>
+                <?= e($m['med_name']) ?><?= ($m['drug_schedule'] ?? 'OTC') !== 'OTC' ? (' [' . e($m['drug_schedule']) . ']') : '' ?> &mdash; <?= $avail <= 0 ? 'Out of stock' : ($avail . ' avail • ' . format_currency($m['med_price']) . ' (GST ' . rtrim(rtrim(number_format((float)($m['gst_percent'] ?? 12), 2), '0'), '.') . '%)') ?>
               </option>
             <?php endforeach; ?>
           </select>
@@ -579,9 +588,23 @@ render_page_start('Point of Sale', 'admin', (string)$_SESSION['user'], 'Barcode 
         </div>
       <?php endif; ?>
 
-      <?php if ($hasRxMed && empty($activeSale['rx_id'])): ?>
+      <?php
+      $hasVerifiedRx = !empty($activeSale['rx_id']) && in_array((string)($activeSale['rx_status'] ?? ''), ['Verified', 'Dispensed'], true);
+      if ($hasRxMed && !$hasVerifiedRx):
+      ?>
+        <div class="alert alert-error" role="alert">
+          <span>
+            <strong>Compliance Block:</strong> Scheduled / Rx medicine(s) in cart require a <strong>Verified</strong> prescription before checkout.
+            <a href="prescriptions.php">Verify a prescription</a> or link one at checkout.
+          </span>
+        </div>
+      <?php endif; ?>
+
+      <?php if ($hasControlledMed): ?>
         <div class="alert alert-warning" role="status">
-          <span>This order includes prescription-only (Rx) medicine. <a href="prescriptions.php">Verify &amp; link a digital prescription</a>.</span>
+          <span>
+            <strong>Schedule H1 / X / NDPS Drug in Cart:</strong> Patient name, age, address, doctor name &amp; registration number will be required at checkout and auto-logged in the statutory register.
+          </span>
         </div>
       <?php endif; ?>
 
@@ -609,7 +632,7 @@ render_page_start('Point of Sale', 'admin', (string)$_SESSION['user'], 'Barcode 
                 <tr>
                   <td>
                     <strong><?= e($item['med_name'] ?: ('Med #' . $item['med_id'])) ?></strong>
-                    <?php if ((int)$item['requires_rx'] === 1): ?><span class="badge badge-info">Rx</span><?php endif; ?>
+                    <?= drug_schedule_badge_html((string)($item['drug_schedule'] ?? 'OTC'), (int)$item['requires_rx'] === 1) ?>
                     <div class="field-hint">
                       <?php if (!empty($item['batch_no'])): ?>Batch: <code><?= e($item['batch_no']) ?></code><?php endif; ?>
                       <?php if (!empty($item['hsn_code'])): ?> &bull; HSN: <code><?= e($item['hsn_code']) ?></code><?php endif; ?>
@@ -751,6 +774,7 @@ render_page_start('Point of Sale', 'admin', (string)$_SESSION['user'], 'Barcode 
       const clinEl = document.getElementById('preview-clinical');
       if (clinEl) {
         const parts = [];
+        if (opt.dataset.schedule && opt.dataset.schedule !== 'OTC') parts.push('Schedule: ' + opt.dataset.schedule);
         if (opt.dataset.hsn) parts.push('HSN: ' + opt.dataset.hsn);
         if (opt.dataset.rx === '1') parts.push('Rx Required');
         if (opt.dataset.comp) parts.push('Comp: ' + opt.dataset.comp);

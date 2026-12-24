@@ -86,6 +86,8 @@ def run_static_checks(php_exe: str) -> None:
     assert "CREATE TABLE `settings`" in sql_text, "Missing settings table in pharmacy.sql"
     assert "CREATE TABLE `sales_payments`" in sql_text, "Missing sales_payments table in pharmacy.sql"
     assert "CREATE TABLE `audit_log`" in sql_text, "Missing audit_log table in pharmacy.sql"
+    assert "CREATE TABLE `controlled_register`" in sql_text, "Missing controlled_register table in pharmacy.sql"
+    assert "`drug_schedule`" in sql_text and "'NDPS'" in sql_text, "Missing drug_schedule ENUM in pharmacy.sql"
     assert "`hsn_code`" in sql_text and "`gst_percent`" in sql_text and "`mrp`" in sql_text, "Missing GST/HSN/MRP columns in pharmacy.sql"
     assert "`totp_secret`" in sql_text and "`must_change_password`" in sql_text and "`session_token`" in sql_text, "Missing security columns in pharmacy.sql"
     assert (ROOT / "uploads" / ".htaccess").is_file(), "Missing uploads/.htaccess"
@@ -145,6 +147,7 @@ def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
         "/customer-view.php", "/supplier-view.php", "/sales-view.php",
         "/salesreport.php", "/gstreport.php", "/settings.php", "/logo-file.php",
         "/audit-log.php", "/change-password.php", "/security-2fa.php",
+        "/h1-register.php", "/controlled-reconciliation.php",
         "/stockreport.php", "/expiryreport.php",
     ]
     for path in protected:
@@ -843,6 +846,111 @@ def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
         "disable_2fa": "1",
     })
     assert "disabled" in r_dis.text.lower()
+
+    # ------------------------------------------------------------------
+    # 7. Controlled-Drug Compliance (Schedules, Rx Block, H1 Register & Reconciliation)
+    # ------------------------------------------------------------------
+    print("[7/7] Testing controlled-drug schedules, Rx block, H1 register & daily reconciliation...")
+
+    # Add an H1 scheduled drug WITHOUT ticking requires_rx -> must auto-enable requires_rx = 1
+    p_cadd = admin.get(base_url + "/inventory-add.php")
+    r_cadd = admin.post(base_url + "/inventory-add.php", data={
+        "csrf_token": extract_csrf(p_cadd.text),
+        "medid": "920", "medname": "Cefixime 200mg H1", "barcode": "8909990009202", "cat": "Tablet",
+        "qty": "0", "sp": "112.00", "mrp": "112.00", "hsn_code": "30042099", "gst_percent": "12",
+        "drug_schedule": "H1", "loc": "Vault H1-1", "min_stock": "10", "reorder_qty": "30",
+        "composition": "Cefixime 200mg", "contraindications": "Cephalosporin allergy", "add": "1",
+    })
+    assert r_cadd.status_code == 200 and "Cefixime 200mg H1" in r_cadd.text
+    assert sql_scalar("SELECT CONCAT(drug_schedule, '|', requires_rx) FROM meds WHERE med_id = 920") == "H1|1"
+
+    # Add a batch of 20 units so batch stock == system stock (20)
+    p_cb = admin.get(base_url + "/batches.php")
+    admin.post(base_url + "/batches.php", data={
+        "csrf_token": extract_csrf(p_cb.text), "med_id": "920", "sup_id": "201",
+        "batch_no": "BCH-920-H1", "mfg_date": "2026-01-01", "exp_date": "2028-12-31",
+        "batch_qty": "20", "unit_cost": "70.00", "add_batch": "1",
+    })
+    assert sql_scalar("SELECT med_qty FROM meds WHERE med_id = 920") == "20"
+
+    # Attempt selling scheduled H1 drug WITHOUT verified Rx -> MUST BE BLOCKED!
+    p_cp1 = admin.get(base_url + "/pos1.php?new=1")
+    admin.post(base_url + "/pos1.php", data={"csrf_token": extract_csrf(p_cp1.text), "cid": "401", "custadd": "1"})
+    ctrl_sid = sql_scalar("SELECT MAX(sale_id) FROM sales")
+    p_cp1 = admin.get(base_url + f"/pos1.php?sid={ctrl_sid}")
+    r_cart_h1 = admin.post(base_url + f"/pos1.php?sid={ctrl_sid}", data={
+        "csrf_token": extract_csrf(p_cp1.text), "sid": ctrl_sid,
+        "medid": "920", "med": "920", "mcqty": "2", "add": "1",
+    })
+    assert "Compliance Block" in r_cart_h1.text and "H1" in r_cart_h1.text
+
+    p_cp2 = admin.get(base_url + f"/pos2.php?sid={ctrl_sid}")
+    r_no_rx = admin.post(base_url + f"/pos2.php?sid={ctrl_sid}", data={
+        "csrf_token": extract_csrf(p_cp2.text), "redeem_points": "0", "custadd": "1",
+    })
+    assert "requires a Verified prescription" in r_no_rx.text, "Scheduled H1 drug checkout was NOT blocked without verified Rx!"
+    assert sql_scalar(f"SELECT status FROM sales WHERE sale_id = {ctrl_sid}") == "Draft"
+
+    # Upload & Verify a prescription for Customer 401 with doctor_reg_no
+    p_rx = admin.get(base_url + "/prescriptions.php")
+    admin.post(base_url + "/prescriptions.php", data={
+        "csrf_token": extract_csrf(p_rx.text), "c_id": "401",
+        "doctor_name": "Dr. Arvind Kini", "doctor_reg_no": "KMC-77441",
+        "rx_date": today_iso, "notes": "Cefixime 200mg BD x 5 days", "add_rx": "1",
+    })
+    new_rx_id = sql_scalar("SELECT MAX(rx_id) FROM prescriptions")
+    p_rx = admin.get(base_url + "/prescriptions.php")
+    admin.post(base_url + "/prescriptions.php", data={
+        "csrf_token": extract_csrf(p_rx.text), "rx_id": new_rx_id, "rx_action": "Verified",
+    })
+
+    # With Verified Rx linked, missing H1 patient address / doctor reg no -> MUST BE BLOCKED!
+    p_cp2 = admin.get(base_url + f"/pos2.php?sid={ctrl_sid}")
+    r_missing_h1 = admin.post(base_url + f"/pos2.php?sid={ctrl_sid}", data={
+        "csrf_token": extract_csrf(p_cp2.text),
+        "rx_id": new_rx_id,
+        "ctrl_patient_name": "Kavya Nair",
+        "ctrl_patient_age": "29",
+        "ctrl_patient_address": "",
+        "ctrl_doctor_name": "Dr. Arvind Kini",
+        "ctrl_doctor_reg_no": "",
+        "redeem_points": "0",
+        "custadd": "1",
+    })
+    assert "Schedule H1/X/NDPS dispensing requires" in r_missing_h1.text
+    assert sql_scalar(f"SELECT status FROM sales WHERE sale_id = {ctrl_sid}") == "Draft"
+
+    # Complete checkout with Verified Rx + full statutory H1 register details -> SUCCEEDS & logs register row!
+    r_ctrl_ok = admin.post(base_url + f"/pos2.php?sid={ctrl_sid}", data={
+        "csrf_token": extract_csrf(r_missing_h1.text),
+        "rx_id": new_rx_id,
+        "ctrl_patient_name": "Kavya Nair",
+        "ctrl_patient_age": "29",
+        "ctrl_patient_address": "12 Temple Road, Puttur",
+        "ctrl_doctor_name": "Dr. Arvind Kini",
+        "ctrl_doctor_reg_no": "KMC-77441",
+        "redeem_points": "0",
+        "custadd": "1",
+    })
+    assert "finalized!" in r_ctrl_ok.text
+    assert sql_scalar(f"SELECT status FROM sales WHERE sale_id = {ctrl_sid}") == "Finalized"
+    assert sql_scalar(f"SELECT CONCAT(med_id,'|',drug_schedule,'|',qty_dispensed,'|',doctor_reg_no,'|',balance_after) FROM controlled_register WHERE sale_id = {ctrl_sid}") == "920|H1|2|KMC-77441|18"
+
+    # Both Admin and Pharmacist can read statutory h1-register.php & CSV export
+    r_h1_adm = admin.get(base_url + f"/h1-register.php?start={today_iso}&end={today_iso}")
+    assert r_h1_adm.status_code == 200 and "KMC-77441" in r_h1_adm.text and "Cefixime 200mg H1" in r_h1_adm.text
+    r_h1_ph = ph.get(base_url + f"/h1-register.php?start={today_iso}&end={today_iso}")
+    assert r_h1_ph.status_code == 200 and "KMC-77441" in r_h1_ph.text
+    r_h1_csv = admin.get(base_url + f"/h1-register.php?export=csv&start={today_iso}&end={today_iso}")
+    assert r_h1_csv.status_code == 200 and "text/csv" in r_h1_csv.headers.get("Content-Type", "") and "KMC-77441" in r_h1_csv.text
+
+    # Daily reconciliation shows Matched first, then highlights Mismatch when system stock diverges
+    r_rec_ok = admin.get(base_url + f"/controlled-reconciliation.php?date={today_iso}")
+    assert r_rec_ok.status_code == 200 and "Cefixime 200mg H1" in r_rec_ok.text
+    sql_scalar("UPDATE meds SET med_qty = med_qty - 2 WHERE med_id = 920")
+    r_rec_mis = admin.get(base_url + f"/controlled-reconciliation.php?date={today_iso}")
+    assert "recon-mismatch-row" in r_rec_mis.text and "Mismatch (-2)" in r_rec_mis.text
+    sql_scalar("UPDATE meds SET med_qty = med_qty + 2 WHERE med_id = 920")
 
     print("ALL SECURITY & INTEGRATION TESTS PASSED!")
 

@@ -73,6 +73,18 @@ function nav_sections_for_role(string $role): array
                         'matches' => ['prescriptions.php'],
                     ],
                     [
+                        'label' => 'Schedule H1 Register',
+                        'href' => 'h1-register.php',
+                        'icon' => 'lock',
+                        'matches' => ['h1-register.php'],
+                    ],
+                    [
+                        'label' => 'Controlled Recon.',
+                        'href' => 'controlled-reconciliation.php',
+                        'icon' => 'clipboard-check',
+                        'matches' => ['controlled-reconciliation.php'],
+                    ],
+                    [
                         'label' => 'Interaction Checker',
                         'href' => 'drug-interactions.php',
                         'icon' => 'shield-alert',
@@ -215,6 +227,18 @@ function nav_sections_for_role(string $role): array
                     'href' => 'prescriptions.php',
                     'icon' => 'file-text',
                     'matches' => ['prescriptions.php'],
+                ],
+                [
+                    'label' => 'Schedule H1 Register',
+                    'href' => 'h1-register.php',
+                    'icon' => 'lock',
+                    'matches' => ['h1-register.php'],
+                ],
+                [
+                    'label' => 'Controlled Recon.',
+                    'href' => 'controlled-reconciliation.php',
+                    'icon' => 'clipboard-check',
+                    'matches' => ['controlled-reconciliation.php'],
                 ],
                 [
                     'label' => 'Interaction Checker',

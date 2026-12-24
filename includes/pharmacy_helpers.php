@@ -386,7 +386,69 @@ function ensure_audit_and_security_schema(mysqli $conn): void
 }
 
 /**
- * Run all idempotent v2.1 / v2.2 schema checks in one call.
+ * Ensure `meds.drug_schedule`, `prescriptions.doctor_reg_no`, and `controlled_register` table exist.
+ */
+function ensure_controlled_drug_schema(mysqli $conn): void
+{
+    if (!empty($_SESSION['schema_controlled_ok'])) {
+        return;
+    }
+    try {
+        $resMed = $conn->query("SHOW COLUMNS FROM `meds` LIKE 'drug_schedule'");
+        if ($resMed && $resMed->num_rows === 0) {
+            $conn->query("ALTER TABLE `meds` ADD COLUMN `drug_schedule` ENUM('OTC','G','H','H1','X','NDPS') NOT NULL DEFAULT 'OTC' AFTER `contraindications`");
+            $conn->query("UPDATE `meds` SET `drug_schedule` = 'H' WHERE `requires_rx` = 1 AND `drug_schedule` = 'OTC'");
+        }
+        if ($resMed) {
+            $resMed->free();
+        }
+
+        $resRx = $conn->query("SHOW COLUMNS FROM `prescriptions` LIKE 'doctor_reg_no'");
+        if ($resRx && $resRx->num_rows === 0) {
+            $conn->query("ALTER TABLE `prescriptions` ADD COLUMN `doctor_reg_no` VARCHAR(60) DEFAULT NULL AFTER `doctor_name`");
+        }
+        if ($resRx) {
+            $resRx->free();
+        }
+
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `controlled_register` (
+              `reg_id` INT NOT NULL AUTO_INCREMENT,
+              `entry_date` DATE NOT NULL,
+              `sale_id` INT NOT NULL,
+              `med_id` INT NOT NULL,
+              `drug_schedule` ENUM('H1','X','NDPS') NOT NULL DEFAULT 'H1',
+              `batch_no` VARCHAR(60) NOT NULL DEFAULT '',
+              `qty_dispensed` INT NOT NULL,
+              `patient_name` VARCHAR(120) NOT NULL,
+              `patient_age` INT NOT NULL,
+              `patient_address` VARCHAR(255) NOT NULL,
+              `doctor_name` VARCHAR(120) NOT NULL,
+              `doctor_reg_no` VARCHAR(60) NOT NULL,
+              `pharmacist_id` INT NOT NULL,
+              `balance_after` INT NOT NULL DEFAULT 0,
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`reg_id`),
+              KEY `idx_cr_date` (`entry_date`),
+              KEY `idx_cr_sale` (`sale_id`),
+              KEY `idx_cr_med` (`med_id`, `entry_date`),
+              CONSTRAINT `fk_cr_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`sale_id`)
+                ON DELETE RESTRICT ON UPDATE CASCADE,
+              CONSTRAINT `fk_cr_med` FOREIGN KEY (`med_id`) REFERENCES `meds` (`med_id`)
+                ON DELETE RESTRICT ON UPDATE CASCADE,
+              CONSTRAINT `fk_cr_pharmacist` FOREIGN KEY (`pharmacist_id`) REFERENCES `employee` (`e_id`)
+                ON DELETE RESTRICT ON UPDATE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $_SESSION['schema_controlled_ok'] = true;
+    } catch (Throwable $e) {
+        // Ignore if permissions prohibit DDL.
+    }
+}
+
+/**
+ * Run all idempotent v2.1 / v2.2 / v2.3 schema checks in one call.
  */
 function ensure_pharmacy_upgrade_schema(mysqli $conn): void
 {
@@ -394,6 +456,67 @@ function ensure_pharmacy_upgrade_schema(mysqli $conn): void
     ensure_meds_gst_columns($conn);
     ensure_sales_gst_and_payments_schema($conn);
     ensure_audit_and_security_schema($conn);
+    ensure_controlled_drug_schema($conn);
+}
+
+/**
+ * Allowed Indian Drugs & Cosmetics Act / NDPS schedules.
+ */
+function allowed_drug_schedules(): array
+{
+    return ['OTC', 'G', 'H', 'H1', 'X', 'NDPS'];
+}
+
+function normalize_drug_schedule($schedule): string
+{
+    $val = strtoupper(trim((string)$schedule));
+    return in_array($val, allowed_drug_schedules(), true) ? $val : 'OTC';
+}
+
+/**
+ * Returns true if schedule legally requires a verified prescription (H, H1, X, NDPS).
+ */
+function is_rx_required_schedule(string $schedule): bool
+{
+    return in_array(strtoupper(trim($schedule)), ['H', 'H1', 'X', 'NDPS'], true);
+}
+
+/**
+ * Returns true if schedule requires statutory controlled-drug register logging (H1, X, NDPS).
+ */
+function is_controlled_register_schedule(string $schedule): bool
+{
+    return in_array(strtoupper(trim($schedule)), ['H1', 'X', 'NDPS'], true);
+}
+
+/**
+ * Render consistent accessible badges (Rx, H, H1, X, NDPS, G) for inventory, batches, and POS.
+ */
+function drug_schedule_badge_html(string $schedule, bool $requiresRx = false, bool $showOtc = false): string
+{
+    $sched = normalize_drug_schedule($schedule);
+    $needsRx = $requiresRx || is_rx_required_schedule($sched);
+    $parts = [];
+
+    if ($needsRx) {
+        $parts[] = '<span class="badge badge-info" title="Valid Prescription Required">Rx</span>';
+    }
+
+    if ($sched === 'NDPS') {
+        $parts[] = '<span class="badge badge-schedule-ndps" title="NDPS Act Narcotic / Psychotropic Controlled Substance">NDPS</span>';
+    } elseif ($sched === 'X') {
+        $parts[] = '<span class="badge badge-schedule-x" title="Schedule X Controlled Substance">Schedule X</span>';
+    } elseif ($sched === 'H1') {
+        $parts[] = '<span class="badge badge-schedule-h1" title="Schedule H1 (Register Required)">H1</span>';
+    } elseif ($sched === 'H') {
+        $parts[] = '<span class="badge badge-schedule-h" title="Schedule H Prescription Drug">H</span>';
+    } elseif ($sched === 'G') {
+        $parts[] = '<span class="badge badge-neutral" title="Schedule G (Medical Supervision)">G</span>';
+    } elseif ($showOtc) {
+        $parts[] = '<span class="badge badge-success" title="Over The Counter">OTC</span>';
+    }
+
+    return implode(' ', $parts);
 }
 
 /**

@@ -22,7 +22,8 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
     try {
         if ($restrictEmployeeId !== null) {
             $stmtLock = $conn->prepare(
-                'SELECT s.sale_id, s.c_id, s.e_id, s.rx_id, s.status, s.points_earned, s.points_redeemed, c.loyalty_points
+                'SELECT s.sale_id, s.c_id, s.e_id, s.rx_id, s.s_date, s.status, s.points_earned, s.points_redeemed,
+                        c.loyalty_points, c.c_fname, c.c_lname, c.c_age
                  FROM sales s
                  INNER JOIN customer c ON c.c_id = s.c_id
                  WHERE s.sale_id = ? AND s.e_id = ? LIMIT 1 FOR UPDATE'
@@ -30,7 +31,8 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
             $stmtLock->bind_param('ii', $sid, $restrictEmployeeId);
         } else {
             $stmtLock = $conn->prepare(
-                'SELECT s.sale_id, s.c_id, s.e_id, s.rx_id, s.status, s.points_earned, s.points_redeemed, c.loyalty_points
+                'SELECT s.sale_id, s.c_id, s.e_id, s.rx_id, s.s_date, s.status, s.points_earned, s.points_redeemed,
+                        c.loyalty_points, c.c_fname, c.c_lname, c.c_age
                  FROM sales s
                  INNER JOIN customer c ON c.c_id = s.c_id
                  WHERE s.sale_id = ? LIMIT 1 FOR UPDATE'
@@ -51,12 +53,14 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
         }
 
         $stmtItems = $conn->prepare(
-            'SELECT si.med_id, si.sale_qty, si.tot_price,
-                    COALESCE(si.gst_percent, m.gst_percent, 0) AS gst_percent
+            "SELECT si.med_id, si.sale_qty, si.tot_price, si.batch_no,
+                    COALESCE(si.gst_percent, m.gst_percent, 0) AS gst_percent,
+                    m.med_name, m.med_qty, COALESCE(m.drug_schedule, 'OTC') AS drug_schedule,
+                    COALESCE(m.requires_rx, 0) AS requires_rx
              FROM sales_items si
              LEFT JOIN meds m ON m.med_id = si.med_id
              WHERE si.sale_id = ?
-             FOR UPDATE'
+             FOR UPDATE"
         );
         $stmtItems->bind_param('i', $sid);
         $stmtItems->execute();
@@ -69,6 +73,66 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
 
         if (empty($items)) {
             throw new RuntimeException('Cannot finalize an empty invoice. Add at least one medicine first.');
+        }
+
+        // Controlled-drug & scheduled Rx compliance checks
+        $hasScheduledRx = false;
+        $controlledItems = [];
+        foreach ($items as $it) {
+            $sched = normalize_drug_schedule($it['drug_schedule'] ?? 'OTC');
+            if ((int)($it['requires_rx'] ?? 0) === 1 || is_rx_required_schedule($sched)) {
+                $hasScheduledRx = true;
+            }
+            if (is_controlled_register_schedule($sched)) {
+                $it['drug_schedule'] = $sched;
+                $controlledItems[] = $it;
+            }
+        }
+
+        $cid = (int)$sRow['c_id'];
+        $effectiveRxId = !empty($sRow['rx_id']) ? (int)$sRow['rx_id'] : (int)($post['rx_id'] ?? 0);
+        $verifiedRxRow = null;
+        if ($effectiveRxId > 0) {
+            $stmtRx = $conn->prepare(
+                "SELECT rx_id, doctor_name, doctor_reg_no FROM prescriptions WHERE rx_id = ? AND c_id = ? AND status = 'Verified' LIMIT 1 FOR UPDATE"
+            );
+            $stmtRx->bind_param('ii', $effectiveRxId, $cid);
+            $stmtRx->execute();
+            $verifiedRxRow = $stmtRx->get_result()->fetch_assoc();
+            $stmtRx->close();
+        }
+
+        if ($hasScheduledRx && !$verifiedRxRow) {
+            throw new RuntimeException('Checkout blocked: Scheduled / prescription medicine requires a Verified prescription linked to this customer.');
+        }
+
+        // Schedule H1 / X / NDPS mandatory statutory register details
+        $ctrlDetails = null;
+        if (!empty($controlledItems)) {
+            $patientName = trim((string)($post['ctrl_patient_name'] ?? ''));
+            $patientAgeRaw = trim((string)($post['ctrl_patient_age'] ?? ''));
+            $patientAge = ctype_digit($patientAgeRaw) ? (int)$patientAgeRaw : 0;
+            $patientAddress = trim((string)($post['ctrl_patient_address'] ?? ''));
+            $doctorName = trim((string)($post['ctrl_doctor_name'] ?? ''));
+            $doctorRegNo = trim((string)($post['ctrl_doctor_reg_no'] ?? ''));
+
+            if ($patientName === '' || $patientAge < 1 || $patientAge > 130 || $patientAddress === '' || $doctorName === '' || $doctorRegNo === '') {
+                throw new RuntimeException(
+                    'Checkout blocked: Schedule H1/X/NDPS dispensing requires patient name, patient age (1-130), patient address, doctor name, and doctor registration number.'
+                );
+            }
+            foreach ($controlledItems as $ci) {
+                if ((int)$ci['sale_qty'] <= 0) {
+                    throw new RuntimeException('Checkout blocked: Invalid quantity dispensed for controlled drug.');
+                }
+            }
+            $ctrlDetails = [
+                'patient_name' => mb_substr($patientName, 0, 120),
+                'patient_age' => $patientAge,
+                'patient_address' => mb_substr($patientAddress, 0, 255),
+                'doctor_name' => mb_substr($doctorName, 0, 120),
+                'doctor_reg_no' => mb_substr($doctorRegNo, 0, 60),
+            ];
         }
 
         // Validate bill-level discount
@@ -105,13 +169,14 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
 
         $earned = (int)floor($netTotal / 10);
 
-        // Save discount & loyalty inputs on Draft sale, then invoke TOTAL_AMT stored procedure
+        // Save discount, Rx link & loyalty inputs on Draft sale, then invoke TOTAL_AMT stored procedure
+        $rxParamForSale = ($verifiedRxRow && $effectiveRxId > 0) ? $effectiveRxId : (!empty($sRow['rx_id']) ? (int)$sRow['rx_id'] : null);
         $updDraft = $conn->prepare(
             "UPDATE sales
-             SET bill_discount_type = ?, bill_discount_value = ?, discount_amt = ?, points_redeemed = ?, points_earned = ?
+             SET bill_discount_type = ?, bill_discount_value = ?, discount_amt = ?, points_redeemed = ?, points_earned = ?, rx_id = ?
              WHERE sale_id = ? AND status <> 'Finalized'"
         );
-        $updDraft->bind_param('sddiii', $billDiscType, $billDiscVal, $loyaltyDiscountAmt, $redeem, $earned, $sid);
+        $updDraft->bind_param('sddiiii', $billDiscType, $billDiscVal, $loyaltyDiscountAmt, $redeem, $earned, $rxParamForSale, $sid);
         $updDraft->execute();
         $updDraft->close();
 
@@ -208,9 +273,53 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
             $insEarn->close();
         }
 
+        // Auto-write statutory controlled_register rows for every Schedule H1 / X / NDPS drug sold
+        $loggedControlled = [];
+        if ($ctrlDetails !== null && !empty($controlledItems)) {
+            $entryDate = !empty($sRow['s_date']) ? (string)$sRow['s_date'] : date('Y-m-d');
+            $pharmId = (int)$sRow['e_id'];
+            $insCtrl = $conn->prepare(
+                'INSERT INTO controlled_register
+                 (entry_date, sale_id, med_id, drug_schedule, batch_no, qty_dispensed, patient_name, patient_age, patient_address, doctor_name, doctor_reg_no, pharmacist_id, balance_after)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            );
+            foreach ($controlledItems as $ci) {
+                $cMedId = (int)$ci['med_id'];
+                $cSched = (string)$ci['drug_schedule'];
+                $cBatch = !empty($ci['batch_no']) ? (string)$ci['batch_no'] : 'General';
+                $cQty = (int)$ci['sale_qty'];
+                $cBal = max(0, (int)$ci['med_qty']);
+                $insCtrl->bind_param(
+                    'siissisisssii',
+                    $entryDate,
+                    $sid,
+                    $cMedId,
+                    $cSched,
+                    $cBatch,
+                    $cQty,
+                    $ctrlDetails['patient_name'],
+                    $ctrlDetails['patient_age'],
+                    $ctrlDetails['patient_address'],
+                    $ctrlDetails['doctor_name'],
+                    $ctrlDetails['doctor_reg_no'],
+                    $pharmId,
+                    $cBal
+                );
+                $insCtrl->execute();
+                $loggedControlled[] = [
+                    'reg_id' => (int)$conn->insert_id,
+                    'med_id' => $cMedId,
+                    'drug_schedule' => $cSched,
+                    'qty_dispensed' => $cQty,
+                    'balance_after' => $cBal,
+                ];
+            }
+            $insCtrl->close();
+        }
+
         // Mark linked prescription as Dispensed
-        if (!empty($sRow['rx_id'])) {
-            $rxId = (int)$sRow['rx_id'];
+        if ($rxParamForSale !== null && $rxParamForSale > 0) {
+            $rxId = (int)$rxParamForSale;
             $updRx = $conn->prepare("UPDATE prescriptions SET status = 'Dispensed', sale_id = ? WHERE rx_id = ? AND status = 'Verified'");
             $updRx->bind_param('ii', $sid, $rxId);
             $updRx->execute();
@@ -229,7 +338,11 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
             'round_off' => $calc['round_off'],
             'total_amt' => $netTotal,
             'payments' => $payments,
+            'controlled_entries' => count($loggedControlled),
         ], $conn);
+        foreach ($loggedControlled as $lc) {
+            audit_log('controlled_register_entry', 'controlled_register', (string)$lc['reg_id'], null, array_merge($lc, ['sale_id' => $sid]), $conn);
+        }
         return [
             'ok' => true,
             'net_total' => $netTotal,
@@ -257,11 +370,28 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
     $fallbackEmp = $opts['fallback_emp'] ?? 'Admin';
     $checkoutError = (string)($opts['error'] ?? '');
     $postData = $opts['post'] ?? [];
+    $customerVerifiedRx = $opts['verified_rx_list'] ?? [];
+    $controlledEntries = $opts['controlled_entries'] ?? [];
 
     $saleId = (int)$saleInfo['sale_id'];
     $isFinalized = (($saleInfo['status'] ?? 'Finalized') === 'Finalized');
     $availPts = max(0, (int)($saleInfo['loyalty_points'] ?? 0));
     $currencySymbol = (string)($settings['currency_symbol'] ?? get_currency_symbol());
+
+    $hasScheduledRx = false;
+    $controlledCartItems = [];
+    foreach ($items as $it) {
+        $sched = normalize_drug_schedule($it['drug_schedule'] ?? 'OTC');
+        if ((int)($it['requires_rx'] ?? 0) === 1 || is_rx_required_schedule($sched)) {
+            $hasScheduledRx = true;
+        }
+        if (is_controlled_register_schedule($sched)) {
+            $it['drug_schedule'] = $sched;
+            $controlledCartItems[] = $it;
+        }
+    }
+    $hasControlledDrug = !empty($controlledCartItems);
+    $hasVerifiedRxLinked = !empty($saleInfo['rx_id']) && in_array((string)($saleInfo['rx_status'] ?? ''), ['Verified', 'Dispensed'], true);
 
     $billDiscType = (string)($saleInfo['bill_discount_type'] ?? 'none');
     $billDiscVal = (float)($saleInfo['bill_discount_value'] ?? 0);
@@ -426,6 +556,7 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
                   <td class="num"><?= $idx + 1 ?></td>
                   <td>
                     <strong><?= e($item['med_name'] ?: ('Medicine #' . $item['med_id'])) ?></strong>
+                    <?= drug_schedule_badge_html((string)($item['drug_schedule'] ?? 'OTC'), (int)($item['requires_rx'] ?? 0) === 1) ?>
                     <div class="field-hint">Batch: <code><?= e($item['batch_no'] ?: 'General') ?></code></div>
                   </td>
                   <td><code><?= e(!empty($item['hsn_code']) ? $item['hsn_code'] : '—') ?></code></td>
@@ -586,14 +717,127 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
         </div>
       <?php endif; ?>
 
-      <!-- Interactive Draft Checkout Form (Bill Discount, Loyalty & Split Payments) -->
+      <!-- Statutory Controlled-Drug Register Recorded Summary (Finalized) -->
+      <?php if ($isFinalized && !empty($controlledEntries)): ?>
+        <div class="controlled-compliance-box" style="margin-block-start: 1.15rem;">
+          <div class="card-header" style="margin-block-end: 0.55rem;">
+            <h3 class="invoice-sub-heading" style="margin: 0;">Statutory Controlled-Drug Register Recorded (<?= count($controlledEntries) ?>)</h3>
+            <a href="h1-register.php" class="btn btn-secondary btn-sm no-print">View H1 Register</a>
+          </div>
+          <div class="table-wrapper">
+            <table class="data-table compact-table">
+              <thead>
+                <tr>
+                  <th scope="col">Reg #</th>
+                  <th scope="col">Drug &amp; Schedule</th>
+                  <th scope="col">Patient (Age &amp; Address)</th>
+                  <th scope="col">Doctor &amp; Reg. No.</th>
+                  <th scope="col">Qty</th>
+                  <th scope="col">Balance</th>
+                </tr>
+              </thead>
+              <tbody>
+                <?php foreach ($controlledEntries as $ce): ?>
+                  <tr>
+                    <td class="num">#<?= (int)$ce['reg_id'] ?></td>
+                    <td><strong><?= e($ce['med_name']) ?></strong> <?= drug_schedule_badge_html((string)$ce['drug_schedule'], true) ?></td>
+                    <td><?= e($ce['patient_name']) ?> (<?= (int)$ce['patient_age'] ?>y) &mdash; <span class="field-hint"><?= e($ce['patient_address']) ?></span></td>
+                    <td><?= e($ce['doctor_name']) ?> <code><?= e($ce['doctor_reg_no']) ?></code></td>
+                    <td class="num"><?= (int)$ce['qty_dispensed'] ?></td>
+                    <td class="num"><?= (int)$ce['balance_after'] ?></td>
+                  </tr>
+                <?php endforeach; ?>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      <?php endif; ?>
+
+      <!-- Interactive Draft Checkout Form (Bill Discount, Loyalty, Compliance & Split Payments) -->
       <?php if (!$isFinalized && !empty($items)): ?>
         <form method="post" action="<?= e($selfUrl) ?>?sid=<?= $saleId ?>" id="pos-checkout-form" class="checkout-panel no-print">
           <?= csrf_field() ?>
           <div class="card-header" style="margin-block-end: 0.85rem;">
-            <h3 class="card-title">Finalize Bill: Discount, Loyalty &amp; Split Payments</h3>
+            <h3 class="card-title">Finalize Bill: Compliance, Discount, Loyalty &amp; Split Payments</h3>
             <span class="badge badge-warning">Draft &mdash; Editable Until Finalized</span>
           </div>
+
+          <?php if ($hasScheduledRx): ?>
+            <div class="controlled-compliance-box<?= !$hasVerifiedRxLinked ? ' is-blocked' : '' ?>" style="margin-block-end: 1rem;">
+              <div class="card-header" style="margin-block-end: 0.5rem;">
+                <h4 class="invoice-sub-heading" style="margin: 0;">
+                  <?= icon('shield-alert', 16) ?>
+                  <span>Scheduled / Prescription Drug Compliance</span>
+                </h4>
+                <span class="badge <?= $hasVerifiedRxLinked ? 'badge-success' : 'badge-danger' ?>">
+                  <?= $hasVerifiedRxLinked ? ('Verified Rx #' . (int)$saleInfo['rx_id'] . ' Linked') : 'Verified Rx Required' ?>
+                </span>
+              </div>
+
+              <?php if (!$hasVerifiedRxLinked): ?>
+                <?php if (!empty($customerVerifiedRx)): ?>
+                  <div class="form-field" style="margin-block-end: 0.75rem;">
+                    <label for="checkout_rx_id">Select Verified Prescription for this Customer <span class="req" aria-hidden="true">*</span></label>
+                    <select id="checkout_rx_id" name="rx_id" required>
+                      <option value="">Choose Verified Rx...</option>
+                      <?php foreach ($customerVerifiedRx as $crx): ?>
+                        <option value="<?= (int)$crx['rx_id'] ?>"<?= (string)($postData['rx_id'] ?? '') === (string)$crx['rx_id'] ? ' selected' : '' ?>>
+                          Rx #<?= (int)$crx['rx_id'] ?> &bull; <?= e($crx['doctor_name']) ?><?= !empty($crx['doctor_reg_no']) ? ' (Reg: ' . e($crx['doctor_reg_no']) . ')' : '' ?> &bull; <?= e($crx['rx_date']) ?>
+                        </option>
+                      <?php endforeach; ?>
+                    </select>
+                  </div>
+                <?php else: ?>
+                  <div class="alert alert-error" role="alert" style="margin-block-end: 0.75rem;">
+                    <span>
+                      <strong>Checkout Blocked:</strong> No Verified prescription exists for this customer.
+                      <a href="prescriptions.php">Upload &amp; verify a prescription first</a>.
+                    </span>
+                  </div>
+                <?php endif; ?>
+              <?php endif; ?>
+
+              <?php if ($hasControlledDrug):
+                $defPatName = (string)($postData['ctrl_patient_name'] ?? ($saleInfo['customer_name'] ?? ''));
+                $defPatAge = (string)($postData['ctrl_patient_age'] ?? ($saleInfo['c_age'] ?? ''));
+                $defPatAddr = (string)($postData['ctrl_patient_address'] ?? '');
+                $defDocName = (string)($postData['ctrl_doctor_name'] ?? ($saleInfo['rx_doctor_name'] ?? ''));
+                $defDocReg = (string)($postData['ctrl_doctor_reg_no'] ?? ($saleInfo['rx_doctor_reg_no'] ?? ''));
+              ?>
+                <p class="field-hint" style="margin-block-end: 0.65rem;">
+                  <strong>Schedule H1 / X / NDPS Statutory Register Required:</strong> Complete all prescriber and patient details below to automatically record dispensing in the statutory register.
+                </p>
+                <div class="form-grid" style="margin-block-end: 0.5rem;">
+                  <div class="form-field">
+                    <label for="ctrl_patient_name">Patient Name <span class="req" aria-hidden="true">*</span></label>
+                    <input type="text" id="ctrl_patient_name" name="ctrl_patient_name" maxlength="120" value="<?= e($defPatName) ?>" required>
+                  </div>
+                  <div class="form-field">
+                    <label for="ctrl_patient_age">Patient Age <span class="req" aria-hidden="true">*</span></label>
+                    <input type="number" id="ctrl_patient_age" name="ctrl_patient_age" min="1" max="130" value="<?= e($defPatAge) ?>" required>
+                  </div>
+                  <div class="form-field span-full">
+                    <label for="ctrl_patient_address">Patient Address <span class="req" aria-hidden="true">*</span></label>
+                    <input type="text" id="ctrl_patient_address" name="ctrl_patient_address" maxlength="255" value="<?= e($defPatAddr) ?>" placeholder="House / Street, City, State" required>
+                  </div>
+                  <div class="form-field">
+                    <label for="ctrl_doctor_name">Prescribing Doctor Name <span class="req" aria-hidden="true">*</span></label>
+                    <input type="text" id="ctrl_doctor_name" name="ctrl_doctor_name" maxlength="120" value="<?= e($defDocName) ?>" placeholder="e.g., Dr. Vikram Bhat" required>
+                  </div>
+                  <div class="form-field">
+                    <label for="ctrl_doctor_reg_no">Doctor Registration No. <span class="req" aria-hidden="true">*</span></label>
+                    <input type="text" id="ctrl_doctor_reg_no" name="ctrl_doctor_reg_no" maxlength="60" value="<?= e($defDocReg) ?>" placeholder="e.g., KMC-48210" required>
+                  </div>
+                </div>
+                <div class="field-hint">
+                  Controlled items to log:
+                  <?php foreach ($controlledCartItems as $ci): ?>
+                    <strong><?= e($ci['med_name']) ?></strong> (<?= e($ci['drug_schedule']) ?> &times; <?= (int)$ci['sale_qty'] ?>)
+                  <?php endforeach; ?>
+                </div>
+              <?php endif; ?>
+            </div>
+          <?php endif; ?>
 
           <div class="form-grid" style="margin-block-end: 1rem;">
             <div class="form-field">

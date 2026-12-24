@@ -10,6 +10,7 @@ CREATE DATABASE IF NOT EXISTS `pharmacy`
 USE `pharmacy`;
 
 SET FOREIGN_KEY_CHECKS = 0;
+DROP TABLE IF EXISTS `controlled_register`;
 DROP TABLE IF EXISTS `audit_log`;
 DROP TABLE IF EXISTS `sales_payments`;
 DROP TABLE IF EXISTS `settings`;
@@ -111,6 +112,7 @@ CREATE TABLE `meds` (
   `reorder_qty` INT NOT NULL DEFAULT 100,
   `composition` VARCHAR(255) NOT NULL DEFAULT '',
   `contraindications` TEXT DEFAULT NULL,
+  `drug_schedule` ENUM('OTC','G','H','H1','X','NDPS') NOT NULL DEFAULT 'OTC',
   `requires_rx` TINYINT(1) NOT NULL DEFAULT 0,
   PRIMARY KEY (`med_id`),
   UNIQUE KEY `uq_med_barcode` (`barcode`),
@@ -230,6 +232,7 @@ CREATE TABLE `prescriptions` (
   `rx_id` INT NOT NULL AUTO_INCREMENT,
   `c_id` INT NOT NULL,
   `doctor_name` VARCHAR(100) NOT NULL,
+  `doctor_reg_no` VARCHAR(60) DEFAULT NULL,
   `rx_date` DATE NOT NULL,
   `notes` VARCHAR(500) DEFAULT NULL,
   `file_path` VARCHAR(255) DEFAULT NULL,
@@ -400,6 +403,37 @@ CREATE TABLE `audit_log` (
   KEY `idx_audit_user` (`user_id`, `role`),
   KEY `idx_audit_action` (`action`),
   KEY `idx_audit_entity` (`entity_type`, `entity_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------------------------
+-- 16. Controlled-Drug Statutory Register (Schedule H1 / X / NDPS)
+-- ----------------------------------------------------------------------------
+CREATE TABLE `controlled_register` (
+  `reg_id` INT NOT NULL AUTO_INCREMENT,
+  `entry_date` DATE NOT NULL,
+  `sale_id` INT NOT NULL,
+  `med_id` INT NOT NULL,
+  `drug_schedule` ENUM('H1','X','NDPS') NOT NULL DEFAULT 'H1',
+  `batch_no` VARCHAR(60) NOT NULL DEFAULT '',
+  `qty_dispensed` INT NOT NULL,
+  `patient_name` VARCHAR(120) NOT NULL,
+  `patient_age` INT NOT NULL,
+  `patient_address` VARCHAR(255) NOT NULL,
+  `doctor_name` VARCHAR(120) NOT NULL,
+  `doctor_reg_no` VARCHAR(60) NOT NULL,
+  `pharmacist_id` INT NOT NULL,
+  `balance_after` INT NOT NULL DEFAULT 0,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`reg_id`),
+  KEY `idx_cr_date` (`entry_date`),
+  KEY `idx_cr_sale` (`sale_id`),
+  KEY `idx_cr_med` (`med_id`, `entry_date`),
+  CONSTRAINT `fk_cr_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`sale_id`)
+    ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT `fk_cr_med` FOREIGN KEY (`med_id`) REFERENCES `meds` (`med_id`)
+    ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT `fk_cr_pharmacist` FOREIGN KEY (`pharmacist_id`) REFERENCES `employee` (`e_id`)
+    ON DELETE RESTRICT ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ============================================================================
@@ -613,9 +647,10 @@ BEGIN
     `location_rack` AS `medlocation`,
     `barcode` AS `medbarcode`,
     `composition` AS `medcomposition`,
+    `drug_schedule` AS `drugschedule`,
     `requires_rx` AS `requiresrx`
   FROM `meds`
-  WHERE CONCAT_WS(' ', `med_id`, `med_name`, `category`, `location_rack`, COALESCE(`barcode`, ''), `hsn_code`, `composition`) LIKE CONCAT('%', `query_str`, '%')
+  WHERE CONCAT_WS(' ', `med_id`, `med_name`, `category`, `location_rack`, COALESCE(`barcode`, ''), `hsn_code`, `drug_schedule`, `composition`) LIKE CONCAT('%', `query_str`, '%')
   ORDER BY `med_name` ASC;
 END$$
 
@@ -678,15 +713,17 @@ INSERT INTO `emplogin` (`e_id`, `e_username`, `e_pass`) VALUES
 (2, 'pharmacist', '$2y$12$TcXo8YmMvy8TovRj4Ox8xuE8ATs1gt1mtCpC5vAKRYsYAx7Od6TaC'),
 (3, 'rohan', '$2y$12$q.7lCZMgtnaVcFY1c5LEM..GZQ9wgeovArxFC7lfmLRVxlL4wcjZi');
 
-INSERT INTO `meds` (`med_id`, `med_name`, `med_qty`, `category`, `med_price`, `mrp`, `hsn_code`, `gst_percent`, `location_rack`, `barcode`, `min_stock`, `reorder_qty`, `composition`, `contraindications`, `requires_rx`) VALUES
-(101, 'Paracetamol 500mg', 240, 'Tablet', 18.50, 18.50, '30049099', 12.00, 'Rack A-1', '8901010001015', 50, 150, 'Acetaminophen (Paracetamol) 500mg', 'Severe hepatic impairment, chronic alcohol dependency', 0),
-(102, 'Amoxicillin 250mg', 32, 'Capsule', 64.00, 64.00, '30041020', 12.00, 'Rack A-2', '8901010001022', 50, 100, 'Amoxicillin Trihydrate 250mg', 'Penicillin or beta-lactam hypersensitivity', 1),
-(103, 'Cough Relief Syrup 100ml', 85, 'Syrup', 112.00, 112.00, '30049069', 12.00, 'Rack B-1', '8901010001039', 40, 80, 'Dextromethorphan 10mg + Chlorpheniramine 2mg / 5ml', 'MAO inhibitor therapy within 14 days, narrow-angle glaucoma', 0),
-(104, 'Cetirizine 10mg', 18, 'Tablet', 24.00, 24.00, '30049099', 5.00, 'Rack A-3', '8901010001046', 50, 120, 'Cetirizine Hydrochloride 10mg', 'End-stage renal disease (CrCl < 10 ml/min)', 0),
-(105, 'Azithromycin 500mg', 110, 'Tablet', 95.00, 95.00, '30042064', 12.00, 'Rack C-1', '8901010001053', 40, 80, 'Azithromycin Dihydrate 500mg', 'History of cholestatic jaundice or QT prolongation', 1),
-(106, 'Omeprazole 20mg', 40, 'Capsule', 52.50, 52.50, '30049099', 12.00, 'Rack C-2', '8901010001060', 50, 100, 'Omeprazole Magnesium 20mg', 'Known hypersensitivity to proton pump inhibitors', 0),
-(107, 'Vitamin D3 Drops', 60, 'Drops', 145.00, 145.00, '30045020', 18.00, 'Rack B-3', '8901010001077', 30, 60, 'Cholecalciferol (Vitamin D3) 800 IU/ml', 'Hypercalcemia, hypervitaminosis D', 0),
-(108, 'Ibuprofen 400mg', 155, 'Tablet', 32.00, 32.00, '30049099', 5.00, 'Rack A-4', '8901010001084', 50, 150, 'Ibuprofen 400mg (NSAID)', 'Active peptic ulcer, severe renal/heart failure, 3rd trimester pregnancy', 0);
+INSERT INTO `meds` (`med_id`, `med_name`, `med_qty`, `category`, `med_price`, `mrp`, `hsn_code`, `gst_percent`, `location_rack`, `barcode`, `min_stock`, `reorder_qty`, `composition`, `contraindications`, `drug_schedule`, `requires_rx`) VALUES
+(101, 'Paracetamol 500mg', 240, 'Tablet', 18.50, 18.50, '30049099', 12.00, 'Rack A-1', '8901010001015', 50, 150, 'Acetaminophen (Paracetamol) 500mg', 'Severe hepatic impairment, chronic alcohol dependency', 'OTC', 0),
+(102, 'Amoxicillin 250mg', 32, 'Capsule', 64.00, 64.00, '30041020', 12.00, 'Rack A-2', '8901010001022', 50, 100, 'Amoxicillin Trihydrate 250mg', 'Penicillin or beta-lactam hypersensitivity', 'H', 1),
+(103, 'Cough Relief Syrup 100ml', 85, 'Syrup', 112.00, 112.00, '30049069', 12.00, 'Rack B-1', '8901010001039', 40, 80, 'Dextromethorphan 10mg + Chlorpheniramine 2mg / 5ml', 'MAO inhibitor therapy within 14 days, narrow-angle glaucoma', 'G', 0),
+(104, 'Cetirizine 10mg', 18, 'Tablet', 24.00, 24.00, '30049099', 5.00, 'Rack A-3', '8901010001046', 50, 120, 'Cetirizine Hydrochloride 10mg', 'End-stage renal disease (CrCl < 10 ml/min)', 'OTC', 0),
+(105, 'Azithromycin 500mg', 110, 'Tablet', 95.00, 95.00, '30042064', 12.00, 'Rack C-1', '8901010001053', 40, 80, 'Azithromycin Dihydrate 500mg', 'History of cholestatic jaundice or QT prolongation', 'H1', 1),
+(106, 'Omeprazole 20mg', 40, 'Capsule', 52.50, 52.50, '30049099', 12.00, 'Rack C-2', '8901010001060', 50, 100, 'Omeprazole Magnesium 20mg', 'Known hypersensitivity to proton pump inhibitors', 'OTC', 0),
+(107, 'Vitamin D3 Drops', 60, 'Drops', 145.00, 145.00, '30045020', 18.00, 'Rack B-3', '8901010001077', 30, 60, 'Cholecalciferol (Vitamin D3) 800 IU/ml', 'Hypercalcemia, hypervitaminosis D', 'OTC', 0),
+(108, 'Ibuprofen 400mg', 155, 'Tablet', 32.00, 32.00, '30049099', 5.00, 'Rack A-4', '8901010001084', 50, 150, 'Ibuprofen 400mg (NSAID)', 'Active peptic ulcer, severe renal/heart failure, 3rd trimester pregnancy', 'OTC', 0),
+(109, 'Alprazolam 0.5mg', 45, 'Tablet', 48.00, 48.00, '30049099', 12.00, 'Vault X-1', '8901010001091', 20, 50, 'Alprazolam 0.5mg (Benzodiazepine)', 'Acute narrow-angle glaucoma, severe respiratory depression', 'X', 1),
+(110, 'Tramadol 50mg', 30, 'Capsule', 85.00, 85.00, '30049099', 12.00, 'Vault N-1', '8901010001107', 15, 40, 'Tramadol Hydrochloride 50mg', 'Acute intoxication with alcohol/opioids, uncontrolled epilepsy', 'NDPS', 1);
 
 INSERT INTO `suppliers` (`sup_id`, `sup_name`, `sup_add`, `sup_phno`, `sup_mail`) VALUES
 (201, 'MedCore Distributors', 'Industrial Estate, Bengaluru', '9900112233', 'orders@medcore.in'),
@@ -705,7 +742,9 @@ INSERT INTO `med_batches` (`med_id`, `sup_id`, `batch_no`, `mfg_date`, `exp_date
 (106, 201, 'BCH-106A', DATE_SUB(CURDATE(), INTERVAL 150 DAY), DATE_ADD(CURDATE(), INTERVAL 180 DAY), 40, 31.00),
 (107, 203, 'BCH-107A', DATE_SUB(CURDATE(), INTERVAL 60 DAY), DATE_ADD(CURDATE(), INTERVAL 300 DAY), 60, 92.00),
 (108, 202, 'BCH-108A', DATE_SUB(CURDATE(), INTERVAL 250 DAY), DATE_ADD(CURDATE(), INTERVAL 75 DAY), 55, 19.00),
-(108, 202, 'BCH-108B', DATE_SUB(CURDATE(), INTERVAL 60 DAY), DATE_ADD(CURDATE(), INTERVAL 330 DAY), 100, 19.00);
+(108, 202, 'BCH-108B', DATE_SUB(CURDATE(), INTERVAL 60 DAY), DATE_ADD(CURDATE(), INTERVAL 330 DAY), 100, 19.00),
+(109, 202, 'BCH-109A', DATE_SUB(CURDATE(), INTERVAL 45 DAY), DATE_ADD(CURDATE(), INTERVAL 320 DAY), 45, 28.00),
+(110, 203, 'BCH-110A', DATE_SUB(CURDATE(), INTERVAL 30 DAY), DATE_ADD(CURDATE(), INTERVAL 335 DAY), 30, 52.00);
 
 -- Disable purchase trigger temporarily while inserting initial stock matching seed quantities
 DROP TRIGGER IF EXISTS `trg_purchase_after_insert`;
@@ -732,9 +771,9 @@ INSERT INTO `customer` (`c_id`, `c_fname`, `c_lname`, `c_age`, `c_sex`, `c_phno`
 (402, 'Suresh', 'Kulkarni', 54, 'Male', '9845022233', 'suresh.k@example.com', 240),
 (403, 'Meera', 'Pai', 41, 'Female', '9845033344', 'meera.pai@example.com', 65);
 
-INSERT INTO `prescriptions` (`rx_id`, `c_id`, `doctor_name`, `rx_date`, `notes`, `status`, `verified_by`, `verified_at`) VALUES
-(1, 401, 'Dr. Vikram Bhat (MD)', DATE_SUB(CURDATE(), INTERVAL 2 DAY), 'Amoxicillin 250mg TID x 5 days for acute throat infection', 'Verified', 'Ananya Rao', NOW()),
-(2, 402, 'Dr. Shreya Kamath', CURDATE(), 'Azithromycin 500mg OD x 3 days + Omeprazole 20mg', 'Pending', NULL, NULL);
+INSERT INTO `prescriptions` (`rx_id`, `c_id`, `doctor_name`, `doctor_reg_no`, `rx_date`, `notes`, `status`, `verified_by`, `verified_at`) VALUES
+(1, 401, 'Dr. Vikram Bhat (MD)', 'KMC-48210', DATE_SUB(CURDATE(), INTERVAL 2 DAY), 'Amoxicillin 250mg TID x 5 days for acute throat infection', 'Verified', 'Ananya Rao', NOW()),
+(2, 402, 'Dr. Shreya Kamath', 'KMC-51904', CURDATE(), 'Azithromycin 500mg OD x 3 days + Omeprazole 20mg', 'Pending', NULL, NULL);
 
 DROP TRIGGER IF EXISTS `trg_sales_items_after_insert`;
 INSERT INTO `sales` (`sale_id`, `c_id`, `s_date`, `s_time`, `subtotal_amt`, `bill_discount_type`, `bill_discount_value`, `bill_discount_amt`, `taxable_amt`, `cgst_amt`, `sgst_amt`, `round_off`, `total_amt`, `discount_amt`, `points_redeemed`, `points_earned`, `status`, `e_id`) VALUES
@@ -791,3 +830,6 @@ INSERT INTO `loyalty_transactions` (`c_id`, `sale_id`, `tx_type`, `points`, `des
 (402, NULL, 'Adjust', 218, 'Senior citizen loyalty balance'),
 (403, 3, 'Earn', 19, 'Points earned on Invoice #3'),
 (403, NULL, 'Adjust', 46, 'Opening loyalty balance');
+
+INSERT INTO `controlled_register` (`entry_date`, `sale_id`, `med_id`, `drug_schedule`, `batch_no`, `qty_dispensed`, `patient_name`, `patient_age`, `patient_address`, `doctor_name`, `doctor_reg_no`, `pharmacist_id`, `balance_after`) VALUES
+(CURDATE(), 3, 105, 'H1', 'BCH-105A', 2, 'Meera Pai', 41, 'Main Road, Puttur, Karnataka', 'Dr. Shreya Kamath', 'KMC-51904', 2, 110);

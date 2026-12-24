@@ -10,7 +10,7 @@ get_pharmacy_settings($conn);
 
 $rows = [];
 $res = $conn->query(
-    'SELECT med_id, med_name, med_qty, min_stock, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, composition, requires_rx
+    'SELECT med_id, med_name, med_qty, min_stock, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, composition, drug_schedule, requires_rx
      FROM meds ORDER BY med_id ASC'
 );
 if ($res) {
@@ -82,9 +82,7 @@ render_page_start('Medicine Inventory', 'admin', (string)$_SESSION['user'], 'Man
               <td class="num" data-value="<?= (int)$row['med_id'] ?>">#<?= (int)$row['med_id'] ?></td>
               <td>
                 <strong><?= e($row['med_name']) ?></strong>
-                <?php if ((int)$row['requires_rx'] === 1): ?>
-                  <span class="badge badge-info">Rx</span>
-                <?php endif; ?>
+                <?= drug_schedule_badge_html((string)($row['drug_schedule'] ?? 'OTC'), (int)$row['requires_rx'] === 1) ?>
                 <?php if (!empty($row['barcode'])): ?>
                   <div class="field-hint"><code><?= e($row['barcode']) ?></code></div>
                 <?php endif; ?>

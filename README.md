@@ -1,8 +1,8 @@
 # Pharmacia — Pharmacy Management System (PHP & MySQL)
 
-**Current Version:** `v2.2.0`
+**Current Version:** `v2.3.0`
 
-A modern, responsive **Pharmacy & Drug Database Management System (DBMS)** built with **PHP**, **MySQL**, **HTML5**, **CSS3**, and **Vanilla JavaScript**. It provides role-based portals for **Administrators** and **Pharmacists** covering complete audit trail logging with JSON diffs, RFC 6238 TOTP 2FA, session inactivity timeout & single-session controls, password policies & admin temporary resets, pharmacy settings & branding, Indian GST tax-inclusive billing (HSN, CGST/SGST split, bill discounts, round-off), split multi-mode payments, GSTR-1 reporting, batch-wise FEFO inventory, barcode scanning, automatic reorder suggestions, supplier purchase orders, digital prescriptions, drug interaction checks, returns/refunds, customer loyalty rewards, and financial/expiry analytics.
+A modern, responsive **Pharmacy & Drug Database Management System (DBMS)** built with **PHP**, **MySQL**, **HTML5**, **CSS3**, and **Vanilla JavaScript**. It provides role-based portals for **Administrators** and **Pharmacists** covering controlled-drug compliance (Schedule H/H1/X/NDPS Rx blocking, statutory H1 register & daily stock reconciliation), complete audit trail logging with JSON diffs, RFC 6238 TOTP 2FA, session inactivity timeout & single-session controls, password policies & admin temporary resets, pharmacy settings & branding, Indian GST tax-inclusive billing (HSN, CGST/SGST split, bill discounts, round-off), split multi-mode payments, GSTR-1 reporting, batch-wise FEFO inventory, barcode scanning, automatic reorder suggestions, supplier purchase orders, digital prescriptions, drug interaction checks, returns/refunds, customer loyalty rewards, and financial/expiry analytics.
 
 ---
 
@@ -11,6 +11,9 @@ A modern, responsive **Pharmacy & Drug Database Management System (DBMS)** built
 ### Clinical, Supply & POS Capabilities
 | Module | Pages | Functionality |
 | :--- | :--- | :--- |
+| **Controlled-Drug Compliance & Schedules** | `inventory-*.php`, `batches.php`, `pos*.php`, `pharm-pos*.php`, `includes/pos_invoice.php` | Classifies medicines into `OTC`, `G`, `H`, `H1`, `X`, and `NDPS` (auto-enabling `requires_rx` for `H`/`H1`/`X`/`NDPS`), displays color-coded `Rx`/`H`/`H1`/`X`/`NDPS` badges across inventory, batches & POS cart, blocks POS checkout unless a **Verified** prescription is linked, and enforces patient/prescriber statutory fields for `H1`/`X`/`NDPS`. |
+| **Statutory Schedule H1 Register** | `h1-register.php` | Read-only printable Drugs & Cosmetics Rules Rule 65(3)(1) register (Admin + Pharmacist) auto-populated on every `H1`/`X`/`NDPS` sale (`controlled_register`), with date-range & schedule filters, print signature block, and formula-safe CSV export. |
+| **Daily Controlled-Drug Reconciliation** | `controlled-reconciliation.php` | Verifies `Opening Stock + Purchases − Sales − Returns = Expected Closing` against actual system & batch stock for controlled drugs, highlighting any stock variance/mismatch in red with CSV & print export. |
 | **Audit Trail & JSON Diff Viewer** | `audit-log.php`, `includes/pharmacy_helpers.php` | Admin-only paginated audit log (`audit_log` table) tracking logins/logouts, medicine CRUD, price changes, stock adjustments, POS finalization & item removals, returns, PO status transitions, employee changes, settings updates, and prescription verification/rejection — with expandable Old-vs-New JSON diffs and formula-safe CSV export. |
 | **Account Security, Password Policy & Admin Reset** | `change-password.php`, `forgot-password.php`, `employee-view.php` | Self-service password change for both roles enforcing strong policy (min 8 chars, upper/lower/digit), plus Admin-issued one-time temporary passwords that force a password change on next login. |
 | **Session Inactivity Timeout & Single Session** | `session-keepalive.php`, `settings.php`, `includes/auth.php`, `assets/js/app.js` | Configurable inactivity timeout (default 20 min) with a 1-minute live countdown JS warning dialog (`Stay Signed In` / auto-logout) and optional **Single Active Session per User** toggle. |
@@ -95,6 +98,8 @@ PHARMACY/
 ├── session-keepalive.php     # Authenticated JSON keepalive endpoint for inactivity warning dialog
 ├── logo-file.php             # Authenticated, path-traversal-safe pharmacy logo streamer
 ├── gstreport.php             # Admin-only GSTR-1 GST Summary Report & CSV export
+├── h1-register.php           # Statutory read-only Schedule H1 / X / NDPS Register (Admin & Pharmacist)
+├── controlled-reconciliation.php # Daily Opening + Purchases - Sales - Returns = Closing reconciliation sheet
 ├── prescription-file.php     # Authenticated, path-traversal-safe prescription file streamer
 ├── index.php                 # Entry redirect to login/dashboard
 ├── mainpage.php              # Admin login portal
@@ -130,7 +135,7 @@ PHARMACY/
 
 ## Database Objects (`database/pharmacy.sql`)
 
-- **Tables**: `settings`, `audit_log` (immutable JSON diff audit trail), `employee`, `admin` (with `must_change_password`, `session_token`, `totp_secret`, `totp_enabled`, `totp_backup_codes`), `emplogin` (with `must_change_password`, `session_token`), `meds` (with `hsn_code`, `gst_percent`, `mrp`), `med_batches`, `suppliers`, `purchase`, `purchase_orders`, `purchase_order_items`, `customer`, `prescriptions`, `sales` (with GST, bill discount & round-off fields), `sales_items` (with per-line HSN, MRP, taxable, CGST & SGST), `sales_payments` (split payments), `drug_interactions`, `returns`, `loyalty_transactions`
+- **Tables**: `settings`, `audit_log` (immutable JSON diff audit trail), `controlled_register` (statutory Schedule H1/X/NDPS dispensing ledger), `employee`, `admin` (with `must_change_password`, `session_token`, `totp_secret`, `totp_enabled`, `totp_backup_codes`), `emplogin` (with `must_change_password`, `session_token`), `meds` (with `hsn_code`, `gst_percent`, `mrp`, `drug_schedule`, `requires_rx`), `med_batches`, `suppliers`, `purchase`, `purchase_orders`, `purchase_order_items`, `customer`, `prescriptions` (with `doctor_reg_no`), `sales` (with GST, bill discount & round-off fields), `sales_items` (with per-line HSN, MRP, taxable, CGST & SGST), `sales_payments` (split payments), `drug_interactions`, `returns`, `loyalty_transactions`
 - **Triggers**:
   - `trg_sales_before_insert`: Auto-populates `s_date`, `s_time`, and default `total_amt`
   - `trg_purchase_after_insert` / `update` / `delete`: Keeps `meds.med_qty` synchronized with incoming stock batches
@@ -182,7 +187,7 @@ Run the automated PHP lint, security, and end-to-end integration test suite in [
 python tests/run_tests.py
 ```
 
-The test suite verifies PHP syntax across all PHP files, security headers & cookie flags, router blocking of sensitive files, CSRF enforcement (login, logout, and mutations), login rate limiting, bcrypt & legacy password migration, prescription & logo upload MIME/magic-byte validation & authenticated streaming, admin-only RBAC on Pharmacy Settings, GST Summary Report, Audit Trail & 2FA, audit trail creation & CSV export, strong password policy & forced one-time temporary password reset, session inactivity timeout & single-active-session revocation, RFC 6238 TOTP 2FA (wrong code rejected, valid TOTP & backup codes accepted), tax-inclusive GST math (`5%`, `12%`, `18%`), bill discounts & round-off, split payment total enforcement, GSTR-1 CSV formula-safe export, XSS escaping, SQL injection resistance, FEFO batch allocation, loyalty earn/redeem, finalized-invoice immutability, Purchase Order locking, and Pharmacist RBAC/IDOR isolation.
+The test suite verifies PHP syntax across all PHP files, security headers & cookie flags, router blocking of sensitive files, CSRF enforcement (login, logout, and mutations), login rate limiting, bcrypt & legacy password migration, prescription & logo upload MIME/magic-byte validation & authenticated streaming, admin-only RBAC on Pharmacy Settings, GST Summary Report, Audit Trail & 2FA, audit trail creation & CSV export, strong password policy & forced one-time temporary password reset, session inactivity timeout & single-active-session revocation, RFC 6238 TOTP 2FA (wrong code rejected, valid TOTP & backup codes accepted), controlled-drug schedule enforcement (blocking scheduled drugs without verified Rx, requiring H1/X/NDPS statutory fields, auto-writing `controlled_register`, verifying `h1-register.php` & daily reconciliation mismatch highlighting while keeping OTC flow unchanged), tax-inclusive GST math (`5%`, `12%`, `18%`), bill discounts & round-off, split payment total enforcement, GSTR-1 CSV formula-safe export, XSS escaping, SQL injection resistance, FEFO batch allocation, loyalty earn/redeem, finalized-invoice immutability, Purchase Order locking, and Pharmacist RBAC/IDOR isolation.
 
 ---
 
@@ -210,6 +215,7 @@ Sample seeded barcodes for testing POS / Inventory scanning: `8901010001015` (Pa
 | Branch | `release/v2.0.1` | v2.0.1 security, E2E test suite & Windows installer release branch |
 | Branch | `release/v2.1.0` | v2.1.0 Pharmacy Settings, GST billing, split payments & GSTR-1 report release branch |
 | Branch | `release/v2.2.0` | v2.2.0 Audit Trail, password policy/resets, session timeout & Admin TOTP 2FA release branch |
+| Branch | `release/v2.3.0` | v2.3.0 Controlled-drug schedules, statutory H1/X/NDPS register & daily reconciliation release branch |
 | Tag | `v0.1.0` | Initial repository setup (`LICENSE`) |
 | Tag | `v1.0.0` | Modernized UI, security, SQL schema & baseline |
 | Tag | `v1.1.0` | Simplified navigation, POS/dashboard upgrades, pharmacist sales history & CSV export |
@@ -217,6 +223,7 @@ Sample seeded barcodes for testing POS / Inventory scanning: `8901010001015` (Pa
 | Tag | `v2.0.1` | Security hardening (bcrypt, rate limiting, RBAC/IDOR, secure Rx streaming), E2E test suite & standalone Windows `.exe` installer |
 | Tag | `v2.1.0` | Pharmacy Settings & logo upload, HSN/MRP/GST tax-inclusive POS billing (CGST+SGST, bill discount, round-off), split payments & GSTR-1 summary report |
 | Tag | `v2.2.0` | Complete Audit Trail (`audit-log.php` + JSON diff + CSV), Change Password & one-time Admin temp resets, session inactivity timeout & single-session mode, pure-PHP RFC 6238 Admin TOTP 2FA |
+| Tag | `v2.3.0` | Controlled-drug compliance (`drug_schedule` OTC/G/H/H1/X/NDPS, POS Rx blocking, statutory `controlled_register` & `h1-register.php`, visual badges, daily stock reconciliation with mismatch alerts) |
 
 ---
 

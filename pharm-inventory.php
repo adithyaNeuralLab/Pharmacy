@@ -27,7 +27,7 @@ if ($searchTerm !== '') {
     while ($conn->more_results() && $conn->next_result()) {
     }
 } else {
-    $res = $conn->query('SELECT med_id AS medid, med_name AS medname, med_qty AS medqty, category AS medcategory, med_price AS medprice, mrp AS medmrp, hsn_code AS medhsn, gst_percent AS medgst, location_rack AS medlocation FROM meds ORDER BY med_name ASC');
+    $res = $conn->query('SELECT med_id AS medid, med_name AS medname, med_qty AS medqty, category AS medcategory, med_price AS medprice, mrp AS medmrp, hsn_code AS medhsn, gst_percent AS medgst, drug_schedule AS drugschedule, requires_rx AS requiresrx, location_rack AS medlocation FROM meds ORDER BY med_name ASC');
     if ($res) {
         while ($r = $res->fetch_assoc()) {
             $rows[] = $r;
@@ -94,7 +94,10 @@ render_page_start('Inventory Lookup', 'pharmacist', $ename, 'Search medicines by
           ?>
             <tr data-status="<?= $rowStatus ?>">
               <td class="num" data-value="<?= (int)$row['medid'] ?>">#<?= (int)$row['medid'] ?></td>
-              <td><strong><?= e($row['medname']) ?></strong></td>
+              <td>
+                <strong><?= e($row['medname']) ?></strong>
+                <?= drug_schedule_badge_html((string)($row['drugschedule'] ?? 'OTC'), (int)($row['requiresrx'] ?? 0) === 1) ?>
+              </td>
               <td class="num" data-value="<?= $qty ?>"><span class="badge <?= $badgeClass ?>"><?= $qty ?> units</span></td>
               <td><span class="badge badge-neutral"><?= e($row['medcategory']) ?></span></td>
               <td>

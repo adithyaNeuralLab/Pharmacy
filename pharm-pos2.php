@@ -47,17 +47,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['custadd']) && $sid > 
 $saleInfo = null;
 $items = [];
 $payments = [];
+$verifiedRxForCust = [];
+$controlledEntries = [];
 if ($sid > 0) {
     $stmt = $conn->prepare(
         "SELECT s.sale_id, s.c_id, s.rx_id, s.status,
-                CONCAT(c.c_fname, ' ', c.c_lname) AS customer_name, c.c_phno, c.loyalty_points,
+                CONCAT(c.c_fname, ' ', c.c_lname) AS customer_name, c.c_age, c.c_phno, c.loyalty_points,
                 s.s_date, s.s_time, s.subtotal_amt, s.bill_discount_type, s.bill_discount_value,
                 s.bill_discount_amt, s.taxable_amt, s.cgst_amt, s.sgst_amt, s.round_off,
                 s.total_amt, s.discount_amt, s.points_redeemed, s.points_earned,
-                CONCAT(e.e_fname, ' ', e.e_lname) AS emp_name
+                CONCAT(e.e_fname, ' ', e.e_lname) AS emp_name,
+                rx.status AS rx_status, rx.doctor_name AS rx_doctor_name, rx.doctor_reg_no AS rx_doctor_reg_no
          FROM sales s
          LEFT JOIN customer c ON c.c_id = s.c_id
          LEFT JOIN employee e ON e.e_id = s.e_id
+         LEFT JOIN prescriptions rx ON rx.rx_id = s.rx_id
          WHERE s.sale_id = ? AND s.e_id = ? LIMIT 1"
     );
     $stmt->bind_param('ii', $sid, $eid);
@@ -68,6 +72,8 @@ if ($sid > 0) {
     if ($saleInfo) {
         $stmtItems = $conn->prepare(
             "SELECT si.med_id, m.med_name, m.med_price,
+                    COALESCE(m.drug_schedule, 'OTC') AS drug_schedule,
+                    COALESCE(m.requires_rx, 0) AS requires_rx,
                     COALESCE(NULLIF(si.unit_price, 0), m.med_price) AS unit_price,
                     COALESCE(NULLIF(si.mrp, 0), NULLIF(m.mrp, 0), m.med_price) AS mrp,
                     COALESCE(NULLIF(si.hsn_code, ''), m.hsn_code, '') AS hsn_code,
@@ -86,6 +92,35 @@ if ($sid > 0) {
         }
         $stmtItems->close();
         $payments = fetch_sale_payments($conn, $sid);
+
+        $custId = (int)$saleInfo['c_id'];
+        $stmtVrx = $conn->prepare("SELECT rx_id, doctor_name, doctor_reg_no, rx_date FROM prescriptions WHERE c_id = ? AND status = 'Verified' ORDER BY rx_id DESC");
+        if ($stmtVrx) {
+            $stmtVrx->bind_param('i', $custId);
+            $stmtVrx->execute();
+            $rVrx = $stmtVrx->get_result();
+            while ($vr = $rVrx->fetch_assoc()) {
+                $verifiedRxForCust[] = $vr;
+            }
+            $stmtVrx->close();
+        }
+
+        $stmtCr = $conn->prepare(
+            'SELECT cr.*, m.med_name
+             FROM controlled_register cr
+             LEFT JOIN meds m ON m.med_id = cr.med_id
+             WHERE cr.sale_id = ?
+             ORDER BY cr.reg_id ASC'
+        );
+        if ($stmtCr) {
+            $stmtCr->bind_param('i', $sid);
+            $stmtCr->execute();
+            $rCr = $stmtCr->get_result();
+            while ($crRow = $rCr->fetch_assoc()) {
+                $controlledEntries[] = $crRow;
+            }
+            $stmtCr->close();
+        }
     }
 }
 
@@ -109,6 +144,8 @@ render_page_start('Sales Invoice', 'pharmacist', $ename, $saleInfo ? ('GST Tax I
       'fallback_emp' => $ename,
       'error' => $checkoutError,
       'post' => $_SERVER['REQUEST_METHOD'] === 'POST' ? $_POST : [],
+      'verified_rx_list' => $verifiedRxForCust,
+      'controlled_entries' => $controlledEntries,
   ]);
   ?>
 <?php endif; ?>

@@ -25,6 +25,7 @@ $form = [
     'reorder_qty' => '100',
     'composition' => '',
     'contraindications' => '',
+    'drug_schedule' => 'OTC',
     'requires_rx' => '0',
 ];
 
@@ -46,7 +47,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
         $form['reorder_qty'] = trim($_POST['reorder_qty'] ?? '100');
         $form['composition'] = trim($_POST['composition'] ?? '');
         $form['contraindications'] = trim($_POST['contraindications'] ?? '');
-        $form['requires_rx'] = isset($_POST['requires_rx']) ? '1' : '0';
+        $form['drug_schedule'] = normalize_drug_schedule($_POST['drug_schedule'] ?? 'OTC');
+        $autoRx = is_rx_required_schedule($form['drug_schedule']);
+        $form['requires_rx'] = ($autoRx || isset($_POST['requires_rx'])) ? '1' : '0';
 
         $id = (int)$form['medid'];
         $qty = (int)$form['qty'];
@@ -60,6 +63,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
         $reorderQty = max(1, (int)$form['reorder_qty']);
         $barcodeParam = $form['barcode'] !== '' ? $form['barcode'] : null;
         $contraParam = $form['contraindications'] !== '' ? $form['contraindications'] : null;
+        $drugSchedule = $form['drug_schedule'];
         $reqRx = (int)$form['requires_rx'];
 
         if ($id <= 0 || $form['medname'] === '' || $qty < 0 || $price < 0 || $mrp < 0 || $form['loc'] === '') {
@@ -70,11 +74,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
             $error = 'MRP cannot be lower than the unit selling price.';
         } else {
             $stmt = $conn->prepare(
-                'INSERT INTO meds (med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, min_stock, reorder_qty, composition, contraindications, requires_rx)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                'INSERT INTO meds (med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, min_stock, reorder_qty, composition, contraindications, drug_schedule, requires_rx)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
             );
             $stmt->bind_param(
-                'isisddsdssiissi',
+                'isisddsdssiisssi',
                 $id,
                 $form['medname'],
                 $qty,
@@ -89,6 +93,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
                 $reorderQty,
                 $form['composition'],
                 $contraParam,
+                $drugSchedule,
                 $reqRx
             );
             if ($stmt->execute()) {
@@ -102,6 +107,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
                     'mrp' => $mrp,
                     'hsn_code' => $hsnCode,
                     'gst_percent' => $gstPercent,
+                    'drug_schedule' => $drugSchedule,
+                    'requires_rx' => $reqRx,
                     'location_rack' => $form['loc'],
                 ], $conn);
                 $conn->close();
@@ -212,6 +219,26 @@ render_page_start('Add New Medicine', 'admin', (string)$_SESSION['user'], 'Regis
         <input type="text" id="composition" name="composition" value="<?= e($form['composition']) ?>" placeholder="e.g., Acetaminophen 500mg">
       </div>
 
+      <div class="form-field">
+        <label for="drug_schedule">Drug Schedule <span class="req" aria-hidden="true">*</span></label>
+        <select id="drug_schedule" name="drug_schedule" required>
+          <?php
+          $scheduleLabels = [
+              'OTC' => 'OTC — Over The Counter',
+              'G' => 'Schedule G — Medical Supervision',
+              'H' => 'Schedule H — Prescription Required (Rx)',
+              'H1' => 'Schedule H1 — Controlled Register + Rx',
+              'X' => 'Schedule X — Habit-Forming / Strict Register + Rx',
+              'NDPS' => 'NDPS — Narcotic / Psychotropic Register + Rx',
+          ];
+          foreach ($scheduleLabels as $sKey => $sLabel):
+          ?>
+            <option value="<?= e($sKey) ?>"<?= $form['drug_schedule'] === $sKey ? ' selected' : '' ?>><?= e($sLabel) ?></option>
+          <?php endforeach; ?>
+        </select>
+        <span class="field-hint">H, H1, X, and NDPS automatically enforce Valid Prescription (Rx).</span>
+      </div>
+
       <div class="form-field span-full">
         <label for="contraindications">Contraindications &amp; Clinical Warnings</label>
         <textarea id="contraindications" name="contraindications" rows="2" placeholder="e.g., Severe hepatic impairment, hypersensitivity..."><?= e($form['contraindications']) ?></textarea>
@@ -220,7 +247,7 @@ render_page_start('Add New Medicine', 'admin', (string)$_SESSION['user'], 'Regis
       <div class="form-field span-full">
         <label class="checkbox-inline" for="requires_rx">
           <input type="checkbox" id="requires_rx" name="requires_rx" value="1"<?= $form['requires_rx'] === '1' ? ' checked' : '' ?>>
-          <span>Requires Valid Prescription (Rx)</span>
+          <span>Requires Valid Prescription (Rx) &mdash; auto-enabled for H / H1 / X / NDPS</span>
         </label>
       </div>
     </div>
@@ -231,6 +258,21 @@ render_page_start('Add New Medicine', 'admin', (string)$_SESSION['user'], 'Regis
     </div>
   </form>
 </section>
+
+<script>
+  (function () {
+    const sched = document.getElementById('drug_schedule');
+    const rx = document.getElementById('requires_rx');
+    if (!sched || !rx) return;
+    const syncRx = () => {
+      if (['H', 'H1', 'X', 'NDPS'].includes(sched.value)) {
+        rx.checked = true;
+      }
+    };
+    sched.addEventListener('change', syncRx);
+    syncRx();
+  })();
+</script>
 
 <?php
 $conn->close();

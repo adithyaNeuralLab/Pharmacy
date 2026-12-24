@@ -35,7 +35,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
         $reorderQty = max(1, (int)($_POST['reorder_qty'] ?? 100));
         $composition = trim($_POST['composition'] ?? '');
         $contraindications = trim($_POST['contraindications'] ?? '');
-        $reqRx = isset($_POST['requires_rx']) ? 1 : 0;
+        $drugSchedule = normalize_drug_schedule($_POST['drug_schedule'] ?? 'OTC');
+        $reqRx = (is_rx_required_schedule($drugSchedule) || isset($_POST['requires_rx'])) ? 1 : 0;
 
         $barcodeParam = $barcode !== '' ? $barcode : null;
         $contraParam = $contraindications !== '' ? $contraindications : null;
@@ -49,7 +50,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
         } else {
             // Capture previous snapshot for audit trail & price/stock change detection
             $oldMed = null;
-            $stmtOld = $conn->prepare('SELECT med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, location_rack, min_stock, reorder_qty FROM meds WHERE med_id = ? LIMIT 1');
+            $stmtOld = $conn->prepare('SELECT med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, drug_schedule, requires_rx, location_rack, min_stock, reorder_qty FROM meds WHERE med_id = ? LIMIT 1');
             if ($stmtOld) {
                 $stmtOld->bind_param('i', $id);
                 $stmtOld->execute();
@@ -60,11 +61,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
             $stmt = $conn->prepare(
                 'UPDATE meds
                  SET med_name = ?, med_qty = ?, category = ?, med_price = ?, mrp = ?, hsn_code = ?, gst_percent = ?, location_rack = ?,
-                     barcode = ?, min_stock = ?, reorder_qty = ?, composition = ?, contraindications = ?, requires_rx = ?
+                     barcode = ?, min_stock = ?, reorder_qty = ?, composition = ?, contraindications = ?, drug_schedule = ?, requires_rx = ?
                  WHERE med_id = ?'
             );
             $stmt->bind_param(
-                'sisddsdssiissii',
+                'sisddsdssiisssii',
                 $name,
                 $qty,
                 $cat,
@@ -78,6 +79,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
                 $reorderQty,
                 $composition,
                 $contraParam,
+                $drugSchedule,
                 $reqRx,
                 $id
             );
@@ -92,6 +94,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
                     'mrp' => $mrp,
                     'hsn_code' => $hsnCode,
                     'gst_percent' => $gstPercent,
+                    'drug_schedule' => $drugSchedule,
+                    'requires_rx' => $reqRx,
                     'location_rack' => $loc,
                     'min_stock' => $minStock,
                     'reorder_qty' => $reorderQty,
@@ -130,7 +134,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
 }
 
 $stmt = $conn->prepare(
-    'SELECT med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, min_stock, reorder_qty, composition, contraindications, requires_rx
+    'SELECT med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, min_stock, reorder_qty, composition, contraindications, drug_schedule, requires_rx
      FROM meds WHERE med_id = ? LIMIT 1'
 );
 $stmt->bind_param('i', $id);
@@ -248,16 +252,37 @@ render_page_start('Update Medicine', 'admin', (string)$_SESSION['user'], 'Edit m
         <input type="text" id="composition" name="composition" value="<?= e($_POST['composition'] ?? $med['composition']) ?>">
       </div>
 
+      <div class="form-field">
+        <label for="drug_schedule">Drug Schedule <span class="req" aria-hidden="true">*</span></label>
+        <?php $currentSched = normalize_drug_schedule($_POST['drug_schedule'] ?? ($med['drug_schedule'] ?? 'OTC')); ?>
+        <select id="drug_schedule" name="drug_schedule" required>
+          <?php
+          $scheduleLabels = [
+              'OTC' => 'OTC — Over The Counter',
+              'G' => 'Schedule G — Medical Supervision',
+              'H' => 'Schedule H — Prescription Required (Rx)',
+              'H1' => 'Schedule H1 — Controlled Register + Rx',
+              'X' => 'Schedule X — Habit-Forming / Strict Register + Rx',
+              'NDPS' => 'NDPS — Narcotic / Psychotropic Register + Rx',
+          ];
+          foreach ($scheduleLabels as $sKey => $sLabel):
+          ?>
+            <option value="<?= e($sKey) ?>"<?= $currentSched === $sKey ? ' selected' : '' ?>><?= e($sLabel) ?></option>
+          <?php endforeach; ?>
+        </select>
+        <span class="field-hint">H, H1, X, and NDPS automatically enforce Valid Prescription (Rx).</span>
+      </div>
+
       <div class="form-field span-full">
         <label for="contraindications">Contraindications &amp; Clinical Warnings</label>
         <textarea id="contraindications" name="contraindications" rows="2"><?= e($_POST['contraindications'] ?? ($med['contraindications'] ?? '')) ?></textarea>
       </div>
 
       <div class="form-field span-full">
-        <?php $rxChecked = $_SERVER['REQUEST_METHOD'] === 'POST' ? isset($_POST['requires_rx']) : ((int)$med['requires_rx'] === 1); ?>
+        <?php $rxChecked = $_SERVER['REQUEST_METHOD'] === 'POST' ? (isset($_POST['requires_rx']) || is_rx_required_schedule($currentSched)) : ((int)$med['requires_rx'] === 1 || is_rx_required_schedule($currentSched)); ?>
         <label class="checkbox-inline" for="requires_rx">
           <input type="checkbox" id="requires_rx" name="requires_rx" value="1"<?= $rxChecked ? ' checked' : '' ?>>
-          <span>Requires Valid Prescription (Rx)</span>
+          <span>Requires Valid Prescription (Rx) &mdash; auto-enabled for H / H1 / X / NDPS</span>
         </label>
       </div>
     </div>
@@ -268,6 +293,21 @@ render_page_start('Update Medicine', 'admin', (string)$_SESSION['user'], 'Edit m
     </div>
   </form>
 </section>
+
+<script>
+  (function () {
+    const sched = document.getElementById('drug_schedule');
+    const rx = document.getElementById('requires_rx');
+    if (!sched || !rx) return;
+    const syncRx = () => {
+      if (['H', 'H1', 'X', 'NDPS'].includes(sched.value)) {
+        rx.checked = true;
+      }
+    };
+    sched.addEventListener('change', syncRx);
+    syncRx();
+  })();
+</script>
 
 <?php
 $conn->close();

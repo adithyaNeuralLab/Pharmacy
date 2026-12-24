@@ -5,6 +5,7 @@ require_once __DIR__ . '/includes/layout.php';
 require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 $auth = require_authenticated($conn);
+ensure_pharmacy_upgrade_schema($conn);
 $isAdmin = $auth['is_admin'];
 $posTarget = $isAdmin ? 'pos1.php' : 'pharm-pos1.php';
 
@@ -15,6 +16,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } elseif (isset($_POST['add_rx'])) {
         $cid = (int)($_POST['c_id'] ?? 0);
         $doctor = trim($_POST['doctor_name'] ?? '');
+        $doctorReg = trim($_POST['doctor_reg_no'] ?? '');
+        $doctorRegParam = $doctorReg !== '' ? mb_substr($doctorReg, 0, 60) : null;
         $rxDate = trim($_POST['rx_date'] ?? date('Y-m-d'));
         $notes = trim($_POST['notes'] ?? '');
 
@@ -24,10 +27,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             try {
                 $filePath = save_prescription_upload($_FILES['rx_file'] ?? []);
                 $stmt = $conn->prepare(
-                    "INSERT INTO prescriptions (c_id, doctor_name, rx_date, notes, file_path, status)
-                     VALUES (?, ?, ?, ?, ?, 'Pending')"
+                    "INSERT INTO prescriptions (c_id, doctor_name, doctor_reg_no, rx_date, notes, file_path, status)
+                     VALUES (?, ?, ?, ?, ?, ?, 'Pending')"
                 );
-                $stmt->bind_param('issss', $cid, $doctor, $rxDate, $notes, $filePath);
+                $stmt->bind_param('isssss', $cid, $doctor, $doctorRegParam, $rxDate, $notes, $filePath);
                 $stmt->execute();
                 $newId = (int)$conn->insert_id;
                 $stmt->close();
@@ -143,6 +146,10 @@ render_page_start('Digital Prescriptions', $auth['role'], $auth['label'], 'Uploa
         <input type="text" id="rx-doc" name="doctor_name" placeholder="e.g., Dr. Vikram Bhat" required>
       </div>
       <div class="form-field">
+        <label for="rx-doc-reg">Doctor Registration No.</label>
+        <input type="text" id="rx-doc-reg" name="doctor_reg_no" maxlength="60" placeholder="e.g., KMC-48210 (required for H1/X/NDPS)">
+      </div>
+      <div class="form-field">
         <label for="rx-date">Prescription Date <span class="req" aria-hidden="true">*</span></label>
         <input type="date" id="rx-date" name="rx_date" value="<?= e(date('Y-m-d')) ?>" required>
       </div>
@@ -212,6 +219,9 @@ render_page_start('Digital Prescriptions', $auth['role'], $auth['label'], 'Uploa
               </td>
               <td>
                 <strong><?= e($r['doctor_name']) ?></strong>
+                <?php if (!empty($r['doctor_reg_no'])): ?>
+                  <span class="badge badge-neutral">Reg: <?= e($r['doctor_reg_no']) ?></span>
+                <?php endif; ?>
                 <?php if (!empty($r['notes'])): ?>
                   <div class="field-hint"><?= e($r['notes']) ?></div>
                 <?php endif; ?>
