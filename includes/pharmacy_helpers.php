@@ -448,7 +448,91 @@ function ensure_controlled_drug_schema(mysqli $conn): void
 }
 
 /**
- * Run all idempotent v2.1 / v2.2 / v2.3 schema checks in one call.
+ * Ensure `doctors`, `customer_allergies`, `prescriptions.doctor_id`, and extended `customer` clinical columns exist.
+ */
+function ensure_clinical_profiles_schema(mysqli $conn): void
+{
+    if (!empty($_SESSION['schema_clinical_ok'])) {
+        return;
+    }
+    try {
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `doctors` (
+              `doctor_id` INT NOT NULL AUTO_INCREMENT,
+              `name` VARCHAR(120) NOT NULL,
+              `specialization` VARCHAR(100) NOT NULL DEFAULT '',
+              `registration_no` VARCHAR(60) NOT NULL,
+              `phone` VARCHAR(25) NOT NULL DEFAULT '',
+              `clinic` VARCHAR(160) NOT NULL DEFAULT '',
+              `commission_percent` DECIMAL(5,2) NOT NULL DEFAULT 0.00,
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`doctor_id`),
+              UNIQUE KEY `uq_doctor_reg_no` (`registration_no`),
+              KEY `idx_doctor_name` (`name`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $custCols = [];
+        $resC = $conn->query('SHOW COLUMNS FROM `customer`');
+        if ($resC) {
+            while ($row = $resC->fetch_assoc()) {
+                $custCols[$row['Field']] = true;
+            }
+            $resC->free();
+        }
+        $custAlters = [
+            'date_of_birth' => 'ADD COLUMN `date_of_birth` DATE DEFAULT NULL AFTER `c_sex`',
+            'gender' => "ADD COLUMN `gender` VARCHAR(20) NOT NULL DEFAULT '' AFTER `date_of_birth`",
+            'blood_group' => "ADD COLUMN `blood_group` VARCHAR(10) NOT NULL DEFAULT '' AFTER `gender`",
+            'known_allergies' => 'ADD COLUMN `known_allergies` TEXT DEFAULT NULL AFTER `blood_group`',
+            'chronic_conditions' => 'ADD COLUMN `chronic_conditions` TEXT DEFAULT NULL AFTER `known_allergies`',
+            'emergency_contact' => "ADD COLUMN `emergency_contact` VARCHAR(120) NOT NULL DEFAULT '' AFTER `chronic_conditions`",
+        ];
+        $addedGender = false;
+        foreach ($custAlters as $col => $clause) {
+            if (!isset($custCols[$col])) {
+                $conn->query('ALTER TABLE `customer` ' . $clause);
+                if ($col === 'gender') {
+                    $addedGender = true;
+                }
+            }
+        }
+        if ($addedGender) {
+            $conn->query("UPDATE `customer` SET `gender` = `c_sex` WHERE `gender` = '' AND `c_sex` <> ''");
+        }
+
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `customer_allergies` (
+              `allergy_id` INT NOT NULL AUTO_INCREMENT,
+              `c_id` INT NOT NULL,
+              `ingredient` VARCHAR(120) NOT NULL,
+              `severity` ENUM('Mild', 'Moderate', 'Severe') NOT NULL DEFAULT 'Moderate',
+              `reaction_notes` VARCHAR(255) DEFAULT NULL,
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`allergy_id`),
+              UNIQUE KEY `uq_cust_ingredient` (`c_id`, `ingredient`),
+              KEY `idx_ca_customer` (`c_id`),
+              CONSTRAINT `fk_ca_customer` FOREIGN KEY (`c_id`) REFERENCES `customer` (`c_id`)
+                ON DELETE CASCADE ON UPDATE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $resRxDoc = $conn->query("SHOW COLUMNS FROM `prescriptions` LIKE 'doctor_id'");
+        if ($resRxDoc && $resRxDoc->num_rows === 0) {
+            $conn->query('ALTER TABLE `prescriptions` ADD COLUMN `doctor_id` INT DEFAULT NULL AFTER `c_id`, ADD KEY `idx_rx_doctor` (`doctor_id`)');
+        }
+        if ($resRxDoc) {
+            $resRxDoc->free();
+        }
+
+        $_SESSION['schema_clinical_ok'] = true;
+    } catch (Throwable $e) {
+        // Ignore if permissions prohibit DDL.
+    }
+}
+
+/**
+ * Run all idempotent v2.1 / v2.2 / v2.3 / v2.4 schema checks in one call.
  */
 function ensure_pharmacy_upgrade_schema(mysqli $conn): void
 {
@@ -457,6 +541,173 @@ function ensure_pharmacy_upgrade_schema(mysqli $conn): void
     ensure_sales_gst_and_payments_schema($conn);
     ensure_audit_and_security_schema($conn);
     ensure_controlled_drug_schema($conn);
+    ensure_clinical_profiles_schema($conn);
+}
+
+/**
+ * Allowed blood group options for patient clinical profiles.
+ */
+function allowed_blood_groups(): array
+{
+    return ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
+}
+
+/**
+ * Fetch structured allergy entries for a customer from `customer_allergies`.
+ */
+function get_customer_allergies(mysqli $conn, int $customerId): array
+{
+    if ($customerId <= 0) {
+        return [];
+    }
+    ensure_clinical_profiles_schema($conn);
+    $list = [];
+    $stmt = $conn->prepare(
+        "SELECT allergy_id, c_id, ingredient, severity, reaction_notes, created_at
+         FROM customer_allergies
+         WHERE c_id = ?
+         ORDER BY FIELD(severity, 'Severe', 'Moderate', 'Mild'), ingredient ASC"
+    );
+    if ($stmt) {
+        $stmt->bind_param('i', $customerId);
+        $stmt->execute();
+        $res = $stmt->get_result();
+        while ($row = $res->fetch_assoc()) {
+            $list[] = $row;
+        }
+        $stmt->close();
+    }
+    return $list;
+}
+
+/**
+ * Screen cart items against a customer's structured allergies (`customer_allergies`)
+ * and free-text `customer.known_allergies` (matching against `composition` and `med_name`).
+ */
+function check_customer_allergies(mysqli $conn, int $customerId, array $items): array
+{
+    if ($customerId <= 0 || empty($items)) {
+        return [];
+    }
+    ensure_clinical_profiles_schema($conn);
+
+    $allergens = [];
+    $seenLower = [];
+
+    foreach (get_customer_allergies($conn, $customerId) as $row) {
+        $ing = trim((string)$row['ingredient']);
+        if ($ing === '') {
+            continue;
+        }
+        $lk = strtolower($ing);
+        $seenLower[$lk] = true;
+        $allergens[] = [
+            'ingredient' => $ing,
+            'severity' => (string)($row['severity'] ?: 'Moderate'),
+            'reaction_notes' => (string)($row['reaction_notes'] ?? ''),
+            'source' => 'structured',
+        ];
+    }
+
+    // Also inspect comma/semicolon-separated keywords in customer.known_allergies
+    $stmtCust = $conn->prepare('SELECT known_allergies FROM customer WHERE c_id = ? LIMIT 1');
+    if ($stmtCust) {
+        $stmtCust->bind_param('i', $customerId);
+        $stmtCust->execute();
+        $cRow = $stmtCust->get_result()->fetch_assoc();
+        $stmtCust->close();
+        $rawKnown = trim((string)($cRow['known_allergies'] ?? ''));
+        if ($rawKnown !== '') {
+            $parts = preg_split('/[,;\r\n]+/', $rawKnown) ?: [];
+            foreach ($parts as $part) {
+                $term = trim($part);
+                if (strlen($term) < 3) {
+                    continue;
+                }
+                $lk = strtolower($term);
+                if (isset($seenLower[$lk])) {
+                    continue;
+                }
+                $seenLower[$lk] = true;
+                $allergens[] = [
+                    'ingredient' => $term,
+                    'severity' => 'Moderate',
+                    'reaction_notes' => 'Recorded in patient known allergies profile',
+                    'source' => 'profile',
+                ];
+            }
+        }
+    }
+
+    if (empty($allergens)) {
+        return [];
+    }
+
+    // Resolve composition & med_name for items if missing from caller payload
+    $missingIds = [];
+    foreach ($items as $it) {
+        $mid = (int)($it['med_id'] ?? 0);
+        if ($mid > 0 && (!isset($it['composition']) || !isset($it['med_name']))) {
+            $missingIds[$mid] = true;
+        }
+    }
+    $medInfoMap = [];
+    if (!empty($missingIds)) {
+        $ids = array_keys($missingIds);
+        $placeholders = implode(',', array_fill(0, count($ids), '?'));
+        $types = str_repeat('i', count($ids));
+        $stmtM = $conn->prepare("SELECT med_id, med_name, composition FROM meds WHERE med_id IN ($placeholders)");
+        if ($stmtM) {
+            $stmtM->bind_param($types, ...$ids);
+            $stmtM->execute();
+            $rM = $stmtM->get_result();
+            while ($mRow = $rM->fetch_assoc()) {
+                $medInfoMap[(int)$mRow['med_id']] = $mRow;
+            }
+            $stmtM->close();
+        }
+    }
+
+    $conflicts = [];
+    $dedupe = [];
+    foreach ($items as $it) {
+        $mid = (int)($it['med_id'] ?? 0);
+        $mName = (string)($it['med_name'] ?? ($medInfoMap[$mid]['med_name'] ?? ('Med #' . $mid)));
+        $comp = (string)($it['composition'] ?? ($medInfoMap[$mid]['composition'] ?? ''));
+        $haystack = strtolower(trim($mName . ' ' . $comp));
+        if ($haystack === '') {
+            continue;
+        }
+
+        foreach ($allergens as $al) {
+            $needle = strtolower($al['ingredient']);
+            if ($needle !== '' && strpos($haystack, $needle) !== false) {
+                $key = $mid . '|' . $needle;
+                if (isset($dedupe[$key])) {
+                    continue;
+                }
+                $dedupe[$key] = true;
+                $conflicts[] = [
+                    'med_id' => $mid,
+                    'med_name' => $mName,
+                    'composition' => $comp,
+                    'ingredient' => $al['ingredient'],
+                    'severity' => $al['severity'],
+                    'reaction_notes' => $al['reaction_notes'],
+                    'source' => $al['source'],
+                ];
+            }
+        }
+    }
+
+    $sevRank = ['Severe' => 0, 'Moderate' => 1, 'Mild' => 2];
+    usort($conflicts, function (array $a, array $b) use ($sevRank): int {
+        $ra = $sevRank[$a['severity']] ?? 1;
+        $rb = $sevRank[$b['severity']] ?? 1;
+        return $ra !== $rb ? ($ra <=> $rb) : strcmp($a['med_name'], $b['med_name']);
+    });
+
+    return $conflicts;
 }
 
 /**

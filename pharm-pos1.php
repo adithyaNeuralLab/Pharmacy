@@ -294,12 +294,15 @@ if (isset($_POST['search']) && !empty($_POST['med'])) {
 $activeSale = null;
 $orderItems = [];
 $orderInteractions = [];
+$orderAllergies = [];
+$patientAllergyList = [];
 $hasRxMed = false;
 $hasControlledMed = false;
 if ($sid > 0) {
     $stmtSale = $conn->prepare(
         "SELECT s.sale_id, s.c_id, s.rx_id, s.status, rx.status AS rx_status,
-                CONCAT(c.c_fname, ' ', c.c_lname) AS customer_name, c.loyalty_points, s.s_date, s.total_amt
+                CONCAT(c.c_fname, ' ', c.c_lname) AS customer_name, c.loyalty_points,
+                c.blood_group, c.known_allergies, c.chronic_conditions, s.s_date, s.total_amt
          FROM sales s
          LEFT JOIN customer c ON c.c_id = s.c_id
          LEFT JOIN prescriptions rx ON rx.rx_id = s.rx_id
@@ -313,7 +316,7 @@ if ($sid > 0) {
     if ($activeSale) {
         $_SESSION['active_pharm_sale_id'] = $sid;
         $stmtItems = $conn->prepare(
-            "SELECT si.med_id, m.med_name, m.med_price,
+            "SELECT si.med_id, m.med_name, m.med_price, COALESCE(m.composition, '') AS composition,
                     COALESCE(m.drug_schedule, 'OTC') AS drug_schedule,
                     COALESCE(NULLIF(si.unit_price, 0), m.med_price) AS unit_price,
                     COALESCE(NULLIF(si.mrp, 0), NULLIF(m.mrp, 0), m.med_price) AS mrp,
@@ -340,6 +343,8 @@ if ($sid > 0) {
         }
         $stmtItems->close();
         $orderInteractions = check_drug_interactions($conn, array_column($orderItems, 'med_id'));
+        $patientAllergyList = get_customer_allergies($conn, (int)$activeSale['c_id']);
+        $orderAllergies = check_customer_allergies($conn, (int)$activeSale['c_id'], $orderItems);
     } else {
         $sid = 0;
         unset($_SESSION['active_pharm_sale_id']);
@@ -533,7 +538,12 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Barcode scanning, FEFO
         </div>
         <div class="invoice-meta-item">
           <small>Customer</small>
-          <strong><?= e($activeSale['customer_name'] ?: ('Customer #' . $activeSale['c_id'])) ?></strong>
+          <strong>
+            <a href="patient-history.php?cid=<?= (int)$activeSale['c_id'] ?>" title="View patient medication history"><?= e($activeSale['customer_name'] ?: ('Customer #' . $activeSale['c_id'])) ?></a>
+            <?php if (!empty($activeSale['blood_group'])): ?>
+              <span class="badge badge-danger"><?= e($activeSale['blood_group']) ?></span>
+            <?php endif; ?>
+          </strong>
         </div>
         <div class="invoice-meta-item">
           <small>Loyalty Balance</small>
@@ -544,6 +554,70 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Barcode scanning, FEFO
           <strong><?= !empty($activeSale['rx_id']) ? ('Rx #' . (int)$activeSale['rx_id']) : 'None' ?></strong>
         </div>
       </div>
+
+      <?php if (!empty($patientAllergyList) || !empty($activeSale['known_allergies']) || !empty($activeSale['chronic_conditions'])): ?>
+        <div class="patient-clinical-strip">
+          <?php if (!empty($patientAllergyList)): ?>
+            <span><strong>Allergies:</strong>
+              <?php foreach ($patientAllergyList as $pal): ?>
+                <span class="badge <?= $pal['severity'] === 'Severe' ? 'badge-danger' : 'badge-warning' ?>"><?= e($pal['ingredient']) ?> (<?= e($pal['severity']) ?>)</span>
+              <?php endforeach; ?>
+            </span>
+          <?php elseif (!empty($activeSale['known_allergies'])): ?>
+            <span><strong>Allergies:</strong> <span class="badge badge-warning"><?= e($activeSale['known_allergies']) ?></span></span>
+          <?php endif; ?>
+          <?php if (!empty($activeSale['chronic_conditions'])): ?>
+            <span class="field-hint"><strong>Conditions:</strong> <?= e($activeSale['chronic_conditions']) ?></span>
+          <?php endif; ?>
+        </div>
+      <?php endif; ?>
+
+      <?php if (!empty($orderAllergies)): ?>
+        <div class="clinical-warning-card is-severe" role="alert">
+          <div class="clinical-warning-title">
+            <?= icon('shield-alert', 18) ?>
+            <span>Allergy Alert: <?= count($orderAllergies) ?> Cart Match<?= count($orderAllergies) === 1 ? '' : 'es' ?></span>
+          </div>
+          <ul class="clinical-warning-list">
+            <?php foreach ($orderAllergies as $oa): ?>
+              <li>
+                <strong>[<?= e($oa['severity']) ?>] <?= e($oa['med_name']) ?></strong> matches patient allergy to <strong><?= e($oa['ingredient']) ?></strong>
+                <?php if (!empty($oa['reaction_notes'])): ?> &mdash; <?= e($oa['reaction_notes']) ?><?php endif; ?>
+              </li>
+            <?php endforeach; ?>
+          </ul>
+          <p class="field-hint" style="margin: 0.45rem 0 0;">Remove the conflicting medicine or provide an audited clinical override reason at checkout.</p>
+        </div>
+        <dialog id="allergy-warning-dialog" class="modal-dialog" aria-labelledby="allergy-warn-title" data-auto-open-allergy>
+          <div class="modal-card">
+            <div class="modal-header">
+              <span class="modal-icon-danger"><?= icon('shield-alert', 22) ?></span>
+              <div>
+                <h2 id="allergy-warn-title" class="modal-title">Patient Allergy Conflict Detected</h2>
+                <p class="modal-desc">Cart contains medicine matching <?= e($activeSale['customer_name'] ?: 'this patient') ?>&rsquo;s documented drug allergies.</p>
+              </div>
+            </div>
+            <ul class="clinical-warning-list" style="margin-block: 0.75rem;">
+              <?php foreach ($orderAllergies as $oa): ?>
+                <li><strong>[<?= e($oa['severity']) ?>] <?= e($oa['med_name']) ?></strong> &rarr; Allergen: <strong><?= e($oa['ingredient']) ?></strong></li>
+              <?php endforeach; ?>
+            </ul>
+            <p class="field-hint">Proceeding to checkout will require a documented clinical override reason logged in the Audit Trail.</p>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-primary" data-allergy-warn-close>Acknowledge &amp; Review Cart</button>
+            </div>
+          </div>
+        </dialog>
+        <script>
+          document.addEventListener('DOMContentLoaded', () => {
+            const dlg = document.getElementById('allergy-warning-dialog');
+            if (!dlg) return;
+            const closeBtn = dlg.querySelector('[data-allergy-warn-close]');
+            if (closeBtn) closeBtn.addEventListener('click', () => dlg.close());
+            if (!dlg.open) dlg.showModal();
+          });
+        </script>
+      <?php endif; ?>
 
       <?php if (!empty($orderInteractions)):
         $hasSevere = false;

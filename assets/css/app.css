@@ -2169,6 +2169,120 @@ dialog.modal-dialog::backdrop {
   background: var(--danger-soft);
 }
 
+/* ==========================================================================
+   Clinical Profiles, Patient Strip & Medication Timeline
+   ========================================================================== */
+
+.patient-clinical-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+  padding: 0.75rem 0.95rem;
+  margin-block-end: 1rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface-alt);
+  font-size: 0.86rem;
+}
+
+.patient-clinical-strip.has-allergy {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.clinical-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 1rem;
+  padding: 1rem;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-alt);
+  border: 1px solid var(--border-color);
+}
+
+.clinical-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  position: relative;
+}
+
+.timeline-entry {
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr);
+  gap: 0.85rem;
+  align-items: start;
+}
+
+.timeline-badge {
+  inline-size: 38px;
+  block-size: 38px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface-alt);
+  color: var(--text-primary);
+}
+
+.timeline-badge.is-sale {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.timeline-badge.is-rx {
+  background: var(--warning-soft);
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
+.timeline-body {
+  padding: 0.9rem 1.05rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface-alt);
+}
+
+.timeline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  flex-wrap: wrap;
+  margin-block-end: 0.5rem;
+}
+
+.timeline-items {
+  list-style: none;
+  margin: 0.5rem 0;
+  padding: 0.5rem 0;
+  border-block: 1px dashed var(--border-color);
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.88rem;
+}
+
+.timeline-items li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.timeline-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-block-start: 0.5rem;
+}
+
 @media (forced-colors: active) {
   .nav-link.is-active,
   .chip-btn[aria-pressed="true"],

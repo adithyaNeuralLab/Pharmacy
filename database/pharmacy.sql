@@ -10,6 +10,7 @@ CREATE DATABASE IF NOT EXISTS `pharmacy`
 USE `pharmacy`;
 
 SET FOREIGN_KEY_CHECKS = 0;
+DROP TABLE IF EXISTS `customer_allergies`;
 DROP TABLE IF EXISTS `controlled_register`;
 DROP TABLE IF EXISTS `audit_log`;
 DROP TABLE IF EXISTS `sales_payments`;
@@ -19,6 +20,7 @@ DROP TABLE IF EXISTS `returns`;
 DROP TABLE IF EXISTS `purchase_order_items`;
 DROP TABLE IF EXISTS `purchase_orders`;
 DROP TABLE IF EXISTS `prescriptions`;
+DROP TABLE IF EXISTS `doctors`;
 DROP TABLE IF EXISTS `drug_interactions`;
 DROP TABLE IF EXISTS `med_batches`;
 DROP TABLE IF EXISTS `sales_items`;
@@ -211,7 +213,7 @@ CREATE TABLE `purchase_order_items` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------
--- 9. Customers (with Loyalty Points)
+-- 9. Customers (with Clinical Profile & Loyalty Points)
 -- ----------------------------------------------------------------------------
 CREATE TABLE `customer` (
   `c_id` INT NOT NULL,
@@ -219,10 +221,50 @@ CREATE TABLE `customer` (
   `c_lname` VARCHAR(50) NOT NULL,
   `c_age` INT NOT NULL,
   `c_sex` VARCHAR(15) NOT NULL,
+  `date_of_birth` DATE DEFAULT NULL,
+  `gender` VARCHAR(20) NOT NULL DEFAULT '',
+  `blood_group` VARCHAR(10) NOT NULL DEFAULT '',
+  `known_allergies` TEXT DEFAULT NULL,
+  `chronic_conditions` TEXT DEFAULT NULL,
+  `emergency_contact` VARCHAR(120) NOT NULL DEFAULT '',
   `c_phno` VARCHAR(20) NOT NULL,
   `c_mail` VARCHAR(100) NOT NULL,
   `loyalty_points` INT NOT NULL DEFAULT 0,
   PRIMARY KEY (`c_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------------------------
+-- 9b. Structured Customer Drug Allergies
+-- ----------------------------------------------------------------------------
+CREATE TABLE `customer_allergies` (
+  `allergy_id` INT NOT NULL AUTO_INCREMENT,
+  `c_id` INT NOT NULL,
+  `ingredient` VARCHAR(120) NOT NULL,
+  `severity` ENUM('Mild', 'Moderate', 'Severe') NOT NULL DEFAULT 'Moderate',
+  `reaction_notes` VARCHAR(255) DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`allergy_id`),
+  UNIQUE KEY `uq_cust_ingredient` (`c_id`, `ingredient`),
+  KEY `idx_ca_customer` (`c_id`),
+  CONSTRAINT `fk_ca_customer` FOREIGN KEY (`c_id`) REFERENCES `customer` (`c_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------------------------
+-- 9c. Prescribing Doctors Directory
+-- ----------------------------------------------------------------------------
+CREATE TABLE `doctors` (
+  `doctor_id` INT NOT NULL AUTO_INCREMENT,
+  `name` VARCHAR(120) NOT NULL,
+  `specialization` VARCHAR(100) NOT NULL DEFAULT '',
+  `registration_no` VARCHAR(60) NOT NULL,
+  `phone` VARCHAR(25) NOT NULL DEFAULT '',
+  `clinic` VARCHAR(160) NOT NULL DEFAULT '',
+  `commission_percent` DECIMAL(5,2) NOT NULL DEFAULT 0.00,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`doctor_id`),
+  UNIQUE KEY `uq_doctor_reg_no` (`registration_no`),
+  KEY `idx_doctor_name` (`name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------
@@ -231,6 +273,7 @@ CREATE TABLE `customer` (
 CREATE TABLE `prescriptions` (
   `rx_id` INT NOT NULL AUTO_INCREMENT,
   `c_id` INT NOT NULL,
+  `doctor_id` INT DEFAULT NULL,
   `doctor_name` VARCHAR(100) NOT NULL,
   `doctor_reg_no` VARCHAR(60) DEFAULT NULL,
   `rx_date` DATE NOT NULL,
@@ -243,8 +286,11 @@ CREATE TABLE `prescriptions` (
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`rx_id`),
   KEY `idx_rx_status` (`status`),
+  KEY `idx_rx_doctor` (`doctor_id`),
   CONSTRAINT `fk_rx_customer` FOREIGN KEY (`c_id`) REFERENCES `customer` (`c_id`)
-    ON DELETE CASCADE ON UPDATE CASCADE
+    ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_rx_doctor` FOREIGN KEY (`doctor_id`) REFERENCES `doctors` (`doctor_id`)
+    ON DELETE SET NULL ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------
@@ -766,14 +812,25 @@ BEGIN
 END$$
 DELIMITER ;
 
-INSERT INTO `customer` (`c_id`, `c_fname`, `c_lname`, `c_age`, `c_sex`, `c_phno`, `c_mail`, `loyalty_points`) VALUES
-(401, 'Kavya', 'Nair', 29, 'Female', '9845011122', 'kavya.nair@example.com', 126),
-(402, 'Suresh', 'Kulkarni', 54, 'Male', '9845022233', 'suresh.k@example.com', 240),
-(403, 'Meera', 'Pai', 41, 'Female', '9845033344', 'meera.pai@example.com', 65);
+INSERT INTO `customer` (`c_id`, `c_fname`, `c_lname`, `c_age`, `c_sex`, `date_of_birth`, `gender`, `blood_group`, `known_allergies`, `chronic_conditions`, `emergency_contact`, `c_phno`, `c_mail`, `loyalty_points`) VALUES
+(401, 'Kavya', 'Nair', 29, 'Female', '1997-04-12', 'Female', 'O+', 'Penicillin, Amoxicillin', 'Seasonal Allergic Rhinitis', 'Ramesh Nair (+91 98450 99111)', '9845011122', 'kavya.nair@example.com', 126),
+(402, 'Suresh', 'Kulkarni', 54, 'Male', '1972-09-25', 'Male', 'B+', 'Ibuprofen, NSAID', 'Hypertension, Type 2 Diabetes', 'Latha Kulkarni (+91 98450 99222)', '9845022233', 'suresh.k@example.com', 240),
+(403, 'Meera', 'Pai', 41, 'Female', '1985-02-18', 'Female', 'A+', NULL, 'Mild Bronchial Asthma', 'Prakash Pai (+91 98450 99333)', '9845033344', 'meera.pai@example.com', 65);
 
-INSERT INTO `prescriptions` (`rx_id`, `c_id`, `doctor_name`, `doctor_reg_no`, `rx_date`, `notes`, `status`, `verified_by`, `verified_at`) VALUES
-(1, 401, 'Dr. Vikram Bhat (MD)', 'KMC-48210', DATE_SUB(CURDATE(), INTERVAL 2 DAY), 'Amoxicillin 250mg TID x 5 days for acute throat infection', 'Verified', 'Ananya Rao', NOW()),
-(2, 402, 'Dr. Shreya Kamath', 'KMC-51904', CURDATE(), 'Azithromycin 500mg OD x 3 days + Omeprazole 20mg', 'Pending', NULL, NULL);
+INSERT INTO `customer_allergies` (`c_id`, `ingredient`, `severity`, `reaction_notes`) VALUES
+(401, 'Penicillin', 'Severe', 'Hives and airway tightness — avoid all beta-lactams'),
+(401, 'Amoxicillin', 'Severe', 'Beta-lactam cross-reactivity'),
+(402, 'Ibuprofen', 'Moderate', 'Gastric irritation and NSAID sensitivity');
+
+INSERT INTO `doctors` (`doctor_id`, `name`, `specialization`, `registration_no`, `phone`, `clinic`, `commission_percent`) VALUES
+(1, 'Dr. Vikram Bhat (MD)', 'Internal Medicine', 'KMC-48210', '9845100101', 'City Care Clinic, Puttur', 5.00),
+(2, 'Dr. Shreya Kamath', 'ENT & Respiratory', 'KMC-51904', '9845100202', 'Coastal Health Centre, Mangalore', 4.00),
+(3, 'Dr. Rajeshwari Hegde', 'Pediatrics', 'KMC-39115', '9845100303', 'Little Steps Clinic, Puttur', 3.50),
+(4, 'Dr. Praveen Alva', 'Orthopedics & Pain', 'KMC-62048', '9845100404', 'Alva Spine & Joint Care, Mangalore', 0.00);
+
+INSERT INTO `prescriptions` (`rx_id`, `c_id`, `doctor_id`, `doctor_name`, `doctor_reg_no`, `rx_date`, `notes`, `status`, `verified_by`, `verified_at`) VALUES
+(1, 401, 1, 'Dr. Vikram Bhat (MD)', 'KMC-48210', DATE_SUB(CURDATE(), INTERVAL 2 DAY), 'Cetirizine 10mg OD x 5 days for allergic rhinitis', 'Verified', 'Ananya Rao', NOW()),
+(2, 402, 2, 'Dr. Shreya Kamath', 'KMC-51904', CURDATE(), 'Azithromycin 500mg OD x 3 days + Omeprazole 20mg', 'Pending', NULL, NULL);
 
 DROP TRIGGER IF EXISTS `trg_sales_items_after_insert`;
 INSERT INTO `sales` (`sale_id`, `c_id`, `s_date`, `s_time`, `subtotal_amt`, `bill_discount_type`, `bill_discount_value`, `bill_discount_amt`, `taxable_amt`, `cgst_amt`, `sgst_amt`, `round_off`, `total_amt`, `discount_amt`, `points_redeemed`, `points_earned`, `status`, `e_id`) VALUES

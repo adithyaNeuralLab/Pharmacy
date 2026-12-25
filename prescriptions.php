@@ -15,22 +15,43 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $error = 'Security check failed. Please try again.';
     } elseif (isset($_POST['add_rx'])) {
         $cid = (int)($_POST['c_id'] ?? 0);
+        $doctorId = (int)($_POST['doctor_id'] ?? 0);
+        $doctorIdParam = null;
         $doctor = trim($_POST['doctor_name'] ?? '');
         $doctorReg = trim($_POST['doctor_reg_no'] ?? '');
+
+        if ($doctorId > 0) {
+            $stmtD = $conn->prepare('SELECT doctor_id, name, registration_no FROM doctors WHERE doctor_id = ? LIMIT 1');
+            if ($stmtD) {
+                $stmtD->bind_param('i', $doctorId);
+                $stmtD->execute();
+                if ($dRow = $stmtD->get_result()->fetch_assoc()) {
+                    $doctorIdParam = (int)$dRow['doctor_id'];
+                    if ($doctor === '') {
+                        $doctor = (string)$dRow['name'];
+                    }
+                    if ($doctorReg === '') {
+                        $doctorReg = (string)$dRow['registration_no'];
+                    }
+                }
+                $stmtD->close();
+            }
+        }
+
         $doctorRegParam = $doctorReg !== '' ? mb_substr($doctorReg, 0, 60) : null;
         $rxDate = trim($_POST['rx_date'] ?? date('Y-m-d'));
         $notes = trim($_POST['notes'] ?? '');
 
         if ($cid <= 0 || $doctor === '' || !valid_iso_date($rxDate)) {
-            $error = 'Please select a customer, doctor name, and a valid prescription date.';
+            $error = 'Please select a customer, doctor name (or directory doctor), and a valid prescription date.';
         } else {
             try {
                 $filePath = save_prescription_upload($_FILES['rx_file'] ?? []);
                 $stmt = $conn->prepare(
-                    "INSERT INTO prescriptions (c_id, doctor_name, doctor_reg_no, rx_date, notes, file_path, status)
-                     VALUES (?, ?, ?, ?, ?, ?, 'Pending')"
+                    "INSERT INTO prescriptions (c_id, doctor_id, doctor_name, doctor_reg_no, rx_date, notes, file_path, status)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, 'Pending')"
                 );
-                $stmt->bind_param('isssss', $cid, $doctor, $doctorRegParam, $rxDate, $notes, $filePath);
+                $stmt->bind_param('iisssss', $cid, $doctorIdParam, $doctor, $doctorRegParam, $rxDate, $notes, $filePath);
                 $stmt->execute();
                 $newId = (int)$conn->insert_id;
                 $stmt->close();
@@ -68,6 +89,13 @@ $customers = [];
 if ($cRes = $conn->query('SELECT c_id, c_fname, c_lname, c_phno FROM customer ORDER BY c_fname ASC, c_lname ASC')) {
     while ($c = $cRes->fetch_assoc()) {
         $customers[] = $c;
+    }
+}
+
+$doctorsList = [];
+if ($dRes = $conn->query('SELECT doctor_id, name, specialization, registration_no, clinic FROM doctors ORDER BY name ASC')) {
+    while ($d = $dRes->fetch_assoc()) {
+        $doctorsList[] = $d;
     }
 }
 
@@ -142,7 +170,22 @@ render_page_start('Digital Prescriptions', $auth['role'], $auth['label'], 'Uploa
         </select>
       </div>
       <div class="form-field">
-        <label for="rx-doc">Prescribing Doctor <span class="req" aria-hidden="true">*</span></label>
+        <label for="rx-doc-filter">Directory Doctor (Searchable)</label>
+        <input type="search" id="rx-doc-filter" placeholder="Type doctor name, reg. no., or clinic..." autocomplete="off" style="margin-block-end: 0.4rem;">
+        <select id="rx-doc-id" name="doctor_id">
+          <option value="">External / Enter manually below...</option>
+          <?php foreach ($doctorsList as $doc): ?>
+            <option value="<?= (int)$doc['doctor_id'] ?>"
+                    data-name="<?= e($doc['name']) ?>"
+                    data-reg="<?= e($doc['registration_no']) ?>"
+                    data-search="<?= e(strtolower($doc['name'] . ' ' . $doc['registration_no'] . ' ' . $doc['specialization'] . ' ' . $doc['clinic'])) ?>">
+              <?= e($doc['name']) ?> &bull; <?= e($doc['registration_no']) ?><?= !empty($doc['specialization']) ? (' (' . e($doc['specialization']) . ')') : '' ?>
+            </option>
+          <?php endforeach; ?>
+        </select>
+      </div>
+      <div class="form-field">
+        <label for="rx-doc">Prescribing Doctor Name <span class="req" aria-hidden="true">*</span></label>
         <input type="text" id="rx-doc" name="doctor_name" placeholder="e.g., Dr. Vikram Bhat" required>
       </div>
       <div class="form-field">
@@ -270,5 +313,33 @@ render_page_start('Digital Prescriptions', $auth['role'], $auth['label'], 'Uploa
 
 <?php
 $conn->close();
+?>
+<script>
+  (function () {
+    const filterEl = document.getElementById('rx-doc-filter');
+    const selectEl = document.getElementById('rx-doc-id');
+    const nameEl = document.getElementById('rx-doc');
+    const regEl = document.getElementById('rx-doc-reg');
+    if (!selectEl) return;
+
+    const docOpts = [...selectEl.options].slice(1);
+    if (filterEl) {
+      filterEl.addEventListener('input', () => {
+        const term = filterEl.value.trim().toLowerCase();
+        docOpts.forEach((opt) => {
+          opt.hidden = term !== '' && !(opt.dataset.search || '').includes(term);
+        });
+      });
+    }
+
+    selectEl.addEventListener('change', () => {
+      const opt = selectEl.options[selectEl.selectedIndex];
+      if (!opt || !opt.value) return;
+      if (nameEl) nameEl.value = opt.dataset.name || '';
+      if (regEl) regEl.value = opt.dataset.reg || '';
+    });
+  })();
+</script>
+<?php
 require_once __DIR__ . '/includes/footer.php';
 ?>

@@ -87,6 +87,9 @@ def run_static_checks(php_exe: str) -> None:
     assert "CREATE TABLE `sales_payments`" in sql_text, "Missing sales_payments table in pharmacy.sql"
     assert "CREATE TABLE `audit_log`" in sql_text, "Missing audit_log table in pharmacy.sql"
     assert "CREATE TABLE `controlled_register`" in sql_text, "Missing controlled_register table in pharmacy.sql"
+    assert "CREATE TABLE `doctors`" in sql_text, "Missing doctors table in pharmacy.sql"
+    assert "CREATE TABLE `customer_allergies`" in sql_text, "Missing customer_allergies table in pharmacy.sql"
+    assert "`blood_group`" in sql_text and "`known_allergies`" in sql_text and "`chronic_conditions`" in sql_text, "Missing clinical profile columns in pharmacy.sql"
     assert "`drug_schedule`" in sql_text and "'NDPS'" in sql_text, "Missing drug_schedule ENUM in pharmacy.sql"
     assert "`hsn_code`" in sql_text and "`gst_percent`" in sql_text and "`mrp`" in sql_text, "Missing GST/HSN/MRP columns in pharmacy.sql"
     assert "`totp_secret`" in sql_text and "`must_change_password`" in sql_text and "`session_token`" in sql_text, "Missing security columns in pharmacy.sql"
@@ -148,6 +151,7 @@ def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
         "/salesreport.php", "/gstreport.php", "/settings.php", "/logo-file.php",
         "/audit-log.php", "/change-password.php", "/security-2fa.php",
         "/h1-register.php", "/controlled-reconciliation.php",
+        "/doctor-view.php", "/doctor-add.php", "/doctor-report.php", "/patient-history.php",
         "/stockreport.php", "/expiryreport.php",
     ]
     for path in protected:
@@ -562,10 +566,14 @@ def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
     r = ph.post(base_url + "/mainpage1.php", data={"csrf_token": extract_csrf(p.text), "uname": "pharmacist", "pwd": "pharma123", "submit": "1"})
     assert "Pharmacist Dashboard" in r.text
 
-    # Pharmacist blocked from Admin pages (including Settings, GST Report, Audit Log & Admin 2FA)
-    for admin_only in ["/adminmainpage.php", "/employee-view.php", "/purchase-orders.php", "/salesreport.php", "/gstreport.php", "/settings.php", "/audit-log.php", "/security-2fa.php", "/pos1.php", "/inventory-add.php"]:
+    # Pharmacist blocked from Admin pages (including Settings, GST Report, Audit Log, Admin 2FA, Doctors & Doctor Sales Report)
+    for admin_only in ["/adminmainpage.php", "/employee-view.php", "/purchase-orders.php", "/salesreport.php", "/gstreport.php", "/settings.php", "/audit-log.php", "/security-2fa.php", "/pos1.php", "/inventory-add.php", "/doctor-view.php", "/doctor-add.php", "/doctor-update.php?id=1", "/doctor-report.php"]:
         ra = ph.get(base_url + admin_only, allow_redirects=False)
         assert ra.status_code in (302, 303), f"Pharmacist accessed admin-only {admin_only}!"
+
+    # Pharmacist CAN access Patient Medication History (shared clinical read/repeat page)
+    r_ph_hist = ph.get(base_url + "/patient-history.php?cid=401")
+    assert r_ph_hist.status_code == 200 and "Patient Medication History" in r_ph_hist.text and "Kavya Nair" in r_ph_hist.text
 
     # Pharmacist POST to settings.php must also be blocked
     ra_post_set = ph.post(base_url + "/settings.php", data={"pharmacy_name": "Hacked", "save_settings": "1"}, allow_redirects=False)
@@ -951,6 +959,124 @@ def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
     r_rec_mis = admin.get(base_url + f"/controlled-reconciliation.php?date={today_iso}")
     assert "recon-mismatch-row" in r_rec_mis.text and "Mismatch (-2)" in r_rec_mis.text
     sql_scalar("UPDATE meds SET med_qty = med_qty + 2 WHERE med_id = 920")
+
+    # ------------------------------------------------------------------
+    # 8. Doctor & Patient Clinical Profiles, Allergy Blocking/Override,
+    #    Patient Medication History + Repeat Purchase & Doctor Sales Report
+    # ------------------------------------------------------------------
+    print("[8/8] Testing doctors directory, clinical profiles, allergy override audit, patient history & doctor report...")
+
+    # Admin adds a new Doctor with 5% referral commission
+    p_dadd = admin.get(base_url + "/doctor-add.php")
+    assert p_dadd.status_code == 200
+    r_dadd = admin.post(base_url + "/doctor-add.php", data={
+        "csrf_token": extract_csrf(p_dadd.text),
+        "name": "Dr. Meenakshi Rao",
+        "registration_no": "KMC-88123",
+        "specialization": "Internal Medicine",
+        "phone": "+91 98450 88123",
+        "clinic": "Rao Polyclinic",
+        "commission_percent": "5.00",
+        "add": "1",
+    })
+    assert "added to directory" in r_dadd.text and "Dr. Meenakshi Rao" in r_dadd.text
+    new_doc_id = sql_scalar("SELECT doctor_id FROM doctors WHERE registration_no = 'KMC-88123'")
+    assert new_doc_id.isdigit()
+
+    # Prescriptions form displays searchable doctor dropdown containing Dr. Meenakshi Rao
+    p_rx_doc = admin.get(base_url + "/prescriptions.php")
+    assert "Dr. Meenakshi Rao" in p_rx_doc.text and "KMC-88123" in p_rx_doc.text
+
+    # Upload & Verify a prescription for Customer 401 (Kavya Nair — Severe Amoxicillin allergy) linked to Dr. Meenakshi Rao
+    admin.post(base_url + "/prescriptions.php", data={
+        "csrf_token": extract_csrf(p_rx_doc.text),
+        "c_id": "401",
+        "doctor_id": new_doc_id,
+        "doctor_name": "Dr. Meenakshi Rao",
+        "doctor_reg_no": "KMC-88123",
+        "rx_date": today_iso,
+        "notes": "Supervised Amoxicillin desensitization test",
+        "add_rx": "1",
+    })
+    doc_rx_id = sql_scalar("SELECT MAX(rx_id) FROM prescriptions")
+    p_rx_doc = admin.get(base_url + "/prescriptions.php")
+    admin.post(base_url + "/prescriptions.php", data={
+        "csrf_token": extract_csrf(p_rx_doc.text),
+        "rx_id": doc_rx_id,
+        "rx_action": "Verified",
+    })
+
+    # Start POS order for Customer 401 linked to doc_rx_id and add Med 102 (Amoxicillin 250mg — matches Kavya's Severe Amoxicillin allergy!)
+    p_al1 = admin.get(base_url + "/pos1.php?new=1")
+    admin.post(base_url + "/pos1.php", data={
+        "csrf_token": extract_csrf(p_al1.text),
+        "cid": "401",
+        "rx_id": doc_rx_id,
+        "custadd": "1",
+    })
+    allergy_sid = sql_scalar("SELECT MAX(sale_id) FROM sales")
+    p_al1 = admin.get(base_url + f"/pos1.php?sid={allergy_sid}")
+    r_al_cart = admin.post(base_url + f"/pos1.php?sid={allergy_sid}", data={
+        "csrf_token": extract_csrf(p_al1.text),
+        "sid": allergy_sid,
+        "medid": "102",
+        "med": "102",
+        "mcqty": "1",
+        "add": "1",
+    })
+    assert "Allergy Alert" in r_al_cart.text and "allergy-warning-dialog" in r_al_cart.text, "Allergy warning modal did not trigger in POS!"
+
+    # Attempt checkout WITHOUT allergy override reason -> MUST BE BLOCKED!
+    p_al2 = admin.get(base_url + f"/pos2.php?sid={allergy_sid}")
+    assert "allergy-override-dialog" in p_al2.text
+    r_al_blk = admin.post(base_url + f"/pos2.php?sid={allergy_sid}", data={
+        "csrf_token": extract_csrf(p_al2.text),
+        "redeem_points": "0",
+        "custadd": "1",
+    })
+    assert "Patient allergy conflict detected" in r_al_blk.text, "Checkout without allergy override reason was NOT blocked!"
+    assert sql_scalar(f"SELECT status FROM sales WHERE sale_id = {allergy_sid}") == "Draft"
+
+    # Finalize WITH explicit allergy override confirmation + reason -> SUCCEEDS & logs audit_log!
+    override_reason = "Physician approved supervised desensitization dose"
+    r_al_ok = admin.post(base_url + f"/pos2.php?sid={allergy_sid}", data={
+        "csrf_token": extract_csrf(r_al_blk.text),
+        "redeem_points": "0",
+        "allergy_override_confirmed": "1",
+        "allergy_override_reason": override_reason,
+        "custadd": "1",
+    })
+    assert "finalized!" in r_al_ok.text
+    assert sql_scalar(f"SELECT status FROM sales WHERE sale_id = {allergy_sid}") == "Finalized"
+    override_audit_cnt = int(sql_scalar(
+        f"SELECT COUNT(*) FROM audit_log WHERE action = 'allergy_override' AND entity_id = '{allergy_sid}' AND new_value LIKE '%desensitization%'"
+    ))
+    assert override_audit_cnt == 1, f"Expected 1 allergy_override audit row for sale {allergy_sid}, got {override_audit_cnt}"
+
+    # Patient Medication History displays clinical profile, allergies & Repeat Last Purchase loads cart into POS
+    r_hist = admin.get(base_url + "/patient-history.php?cid=401")
+    assert r_hist.status_code == 200 and "Kavya Nair" in r_hist.text and "O+" in r_hist.text and "Amoxicillin" in r_hist.text
+    r_repeat = admin.post(base_url + "/patient-history.php?cid=401", data={
+        "csrf_token": extract_csrf(r_hist.text),
+        "cid": "401",
+        "repeat_last_purchase": "1",
+    })
+    assert "Loaded" in r_repeat.text and "new POS Order #" in r_repeat.text
+    repeat_sid = sql_scalar("SELECT MAX(sale_id) FROM sales")
+    assert int(repeat_sid) > int(allergy_sid)
+    assert sql_scalar(f"SELECT status FROM sales WHERE sale_id = {repeat_sid}") == "Draft"
+    assert int(sql_scalar(f"SELECT COUNT(*) FROM sales_items WHERE sale_id = {repeat_sid}")) >= 1
+
+    # Doctor-wise sales report shows Dr. Meenakshi Rao, linked invoice & formula-safe CSV export
+    r_doc_rep = admin.get(base_url + f"/doctor-report.php?start={today_iso}&end={today_iso}")
+    assert r_doc_rep.status_code == 200 and "Dr. Meenakshi Rao" in r_doc_rep.text and f"#{allergy_sid}" in r_doc_rep.text
+    r_doc_csv = admin.get(base_url + f"/doctor-report.php?export=csv&start={today_iso}&end={today_iso}")
+    assert r_doc_csv.status_code == 200 and "text/csv" in r_doc_csv.headers.get("Content-Type", "") and "Dr. Meenakshi Rao" in r_doc_csv.text
+
+    # Pharmacist cannot POST to doctor-delete.php (RBAC)
+    r_ph_del_doc = ph.post(base_url + "/doctor-delete.php", data={"id": new_doc_id}, allow_redirects=False)
+    assert r_ph_del_doc.status_code in (302, 303), "Pharmacist was able to POST to doctor-delete.php!"
+    assert sql_scalar(f"SELECT COUNT(*) FROM doctors WHERE doctor_id = {new_doc_id}") == "1"
 
     print("ALL SECURITY & INTEGRATION TESTS PASSED!")
 

@@ -55,7 +55,8 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
         $stmtItems = $conn->prepare(
             "SELECT si.med_id, si.sale_qty, si.tot_price, si.batch_no,
                     COALESCE(si.gst_percent, m.gst_percent, 0) AS gst_percent,
-                    m.med_name, m.med_qty, COALESCE(m.drug_schedule, 'OTC') AS drug_schedule,
+                    m.med_name, m.med_qty, COALESCE(m.composition, '') AS composition,
+                    COALESCE(m.drug_schedule, 'OTC') AS drug_schedule,
                     COALESCE(m.requires_rx, 0) AS requires_rx
              FROM sales_items si
              LEFT JOIN meds m ON m.med_id = si.med_id
@@ -104,6 +105,19 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
 
         if ($hasScheduledRx && !$verifiedRxRow) {
             throw new RuntimeException('Checkout blocked: Scheduled / prescription medicine requires a Verified prescription linked to this customer.');
+        }
+
+        // Patient allergy screening — requires explicit override confirmation & reason
+        $allergyConflicts = check_customer_allergies($conn, $cid, $items);
+        $allergyOverrideReason = '';
+        if (!empty($allergyConflicts)) {
+            $allergyOverrideReason = mb_substr(trim((string)($post['allergy_override_reason'] ?? '')), 0, 500);
+            $overrideConfirmed = ((string)($post['allergy_override_confirmed'] ?? '') === '1');
+            if (!$overrideConfirmed || mb_strlen($allergyOverrideReason) < 5) {
+                throw new RuntimeException(
+                    'Checkout blocked: Patient allergy conflict detected! A clinical override reason (minimum 5 characters) and explicit confirmation are required.'
+                );
+            }
         }
 
         // Schedule H1 / X / NDPS mandatory statutory register details
@@ -343,6 +357,13 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
         foreach ($loggedControlled as $lc) {
             audit_log('controlled_register_entry', 'controlled_register', (string)$lc['reg_id'], null, array_merge($lc, ['sale_id' => $sid]), $conn);
         }
+        if (!empty($allergyConflicts) && $allergyOverrideReason !== '') {
+            audit_log('allergy_override', 'sale', (string)$sid, null, [
+                'c_id' => $cid,
+                'override_reason' => $allergyOverrideReason,
+                'conflicts' => $allergyConflicts,
+            ], $conn);
+        }
         return [
             'ok' => true,
             'net_total' => $netTotal,
@@ -372,6 +393,7 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
     $postData = $opts['post'] ?? [];
     $customerVerifiedRx = $opts['verified_rx_list'] ?? [];
     $controlledEntries = $opts['controlled_entries'] ?? [];
+    $allergyConflicts = $opts['allergy_conflicts'] ?? [];
 
     $saleId = (int)$saleInfo['sale_id'];
     $isFinalized = (($saleInfo['status'] ?? 'Finalized') === 'Finalized');
@@ -762,6 +784,39 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
             <span class="badge badge-warning">Draft &mdash; Editable Until Finalized</span>
           </div>
 
+          <?php if (!empty($allergyConflicts)):
+            $prevOverrideReason = (string)($postData['allergy_override_reason'] ?? '');
+            $prevOverrideChecked = ((string)($postData['allergy_override_confirmed'] ?? '') === '1');
+          ?>
+            <div class="clinical-warning-card is-severe" style="margin-block-end: 1rem;" role="alert">
+              <div class="clinical-warning-title">
+                <?= icon('shield-alert', 18) ?>
+                <span>Patient Allergy Alert (<?= count($allergyConflicts) ?> Conflict<?= count($allergyConflicts) === 1 ? '' : 's' ?>) &mdash; Blocking Confirmation Required</span>
+              </div>
+              <ul class="clinical-warning-list">
+                <?php foreach ($allergyConflicts as $ac): ?>
+                  <li>
+                    <strong>[<?= e($ac['severity']) ?>] <?= e($ac['med_name']) ?></strong> matches patient allergy to <strong><?= e($ac['ingredient']) ?></strong>
+                    <?php if (!empty($ac['composition'])): ?>(Comp: <?= e($ac['composition']) ?>)<?php endif; ?>
+                    <?php if (!empty($ac['reaction_notes'])): ?> &mdash; <?= e($ac['reaction_notes']) ?><?php endif; ?>
+                  </li>
+                <?php endforeach; ?>
+              </ul>
+              <div class="form-grid" style="margin-block-start: 0.75rem;">
+                <div class="form-field span-full">
+                  <label for="allergy_override_reason">Clinical Override Reason (Logged to Audit Trail) <span class="req" aria-hidden="true">*</span></label>
+                  <input type="text" id="allergy_override_reason" name="allergy_override_reason" maxlength="500" value="<?= e($prevOverrideReason) ?>" placeholder="Explain clinical justification or prescribing doctor confirmation (min 5 chars)...">
+                </div>
+                <div class="form-field span-full">
+                  <label class="checkbox-inline" for="allergy_override_confirmed">
+                    <input type="checkbox" id="allergy_override_confirmed" name="allergy_override_confirmed" value="1"<?= $prevOverrideChecked ? ' checked' : '' ?>>
+                    <span>I confirm I have reviewed this patient allergy warning and authorize dispensing override.</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          <?php endif; ?>
+
           <?php if ($hasScheduledRx): ?>
             <div class="controlled-compliance-box<?= !$hasVerifiedRxLinked ? ' is-blocked' : '' ?>" style="margin-block-end: 1rem;">
               <div class="card-header" style="margin-block-end: 0.5rem;">
@@ -1085,14 +1140,90 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
                   e.preventDefault();
                   updatePaymentBalance();
                   amtInputs[amtInputs.length - 1]?.focus();
+                  return;
+                }
+
+                // Blocking allergy override confirmation modal
+                const allergyDialog = document.getElementById('allergy-override-dialog');
+                const formReason = document.getElementById('allergy_override_reason');
+                const formConfirm = document.getElementById('allergy_override_confirmed');
+                if (allergyDialog && formReason && formConfirm) {
+                  if (!formConfirm.checked || formReason.value.trim().length < 5) {
+                    e.preventDefault();
+                    const modalReason = document.getElementById('modal-allergy-reason');
+                    const modalConfirm = document.getElementById('modal-allergy-confirm');
+                    if (modalReason) modalReason.value = formReason.value;
+                    if (modalConfirm) modalConfirm.checked = formConfirm.checked;
+                    allergyDialog.showModal();
+                  }
                 }
               });
+            }
+
+            const allergyDialog = document.getElementById('allergy-override-dialog');
+            if (allergyDialog) {
+              const modalCancel = allergyDialog.querySelector('[data-allergy-cancel]');
+              const modalProceed = document.getElementById('modal-allergy-proceed');
+              const modalReason = document.getElementById('modal-allergy-reason');
+              const modalConfirm = document.getElementById('modal-allergy-confirm');
+              const modalErr = document.getElementById('modal-allergy-error');
+              if (modalCancel) modalCancel.addEventListener('click', () => allergyDialog.close());
+              if (modalProceed) {
+                modalProceed.addEventListener('click', () => {
+                  const rVal = (modalReason?.value || '').trim();
+                  if (rVal.length < 5 || !modalConfirm?.checked) {
+                    if (modalErr) {
+                      modalErr.textContent = 'Enter a clinical override reason (at least 5 characters) and check the confirmation box.';
+                      modalErr.hidden = false;
+                    }
+                    return;
+                  }
+                  const formReason = document.getElementById('allergy_override_reason');
+                  const formConfirm = document.getElementById('allergy_override_confirmed');
+                  if (formReason) formReason.value = rVal;
+                  if (formConfirm) formConfirm.checked = true;
+                  allergyDialog.close();
+                  if (form) form.requestSubmit(document.getElementById('btn-finalize-order'));
+                });
+              }
             }
 
             updateRemoveButtons();
             computeTotals();
           })();
         </script>
+
+        <?php if (!empty($allergyConflicts)): ?>
+          <dialog id="allergy-override-dialog" class="modal-dialog" aria-labelledby="allergy-override-title">
+            <div class="modal-card">
+              <div class="modal-header">
+                <span class="modal-icon-danger"><?= icon('shield-alert', 22) ?></span>
+                <div>
+                  <h2 id="allergy-override-title" class="modal-title">Blocking Patient Allergy Warning</h2>
+                  <p class="modal-desc">One or more medicines in this invoice match the patient&rsquo;s recorded allergies. Override requires a reason and is permanently recorded in the Audit Trail.</p>
+                </div>
+              </div>
+              <ul class="clinical-warning-list" style="margin-block: 0.75rem;">
+                <?php foreach ($allergyConflicts as $ac): ?>
+                  <li><strong>[<?= e($ac['severity']) ?>] <?= e($ac['med_name']) ?></strong> &rarr; Allergen: <strong><?= e($ac['ingredient']) ?></strong></li>
+                <?php endforeach; ?>
+              </ul>
+              <div id="modal-allergy-error" class="alert alert-error" hidden></div>
+              <div class="form-field" style="margin-block-end: 0.75rem;">
+                <label for="modal-allergy-reason">Override Reason <span class="req" aria-hidden="true">*</span></label>
+                <textarea id="modal-allergy-reason" rows="2" placeholder="Document physician approval or clinical rationale (min 5 chars)..."></textarea>
+              </div>
+              <label class="checkbox-inline" for="modal-allergy-confirm">
+                <input type="checkbox" id="modal-allergy-confirm" value="1">
+                <span>I confirm clinical override and accept logging to the Audit Trail.</span>
+              </label>
+              <div class="modal-actions">
+                <button type="button" class="btn btn-secondary" data-allergy-cancel>Cancel &amp; Review Cart</button>
+                <button type="button" class="btn btn-danger" id="modal-allergy-proceed">Confirm Override &amp; Finalize</button>
+              </div>
+            </div>
+          </dialog>
+        <?php endif; ?>
       <?php else: ?>
         <div class="form-actions no-print">
           <?php if (!$isFinalized): ?>

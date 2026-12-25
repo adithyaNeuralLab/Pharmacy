@@ -2,8 +2,10 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_pharmacist();
+ensure_pharmacy_upgrade_schema($conn);
 $ename = get_pharmacist_name($conn);
 
 $searchTerm = trim($_POST['valuetosearch'] ?? $_GET['q'] ?? '');
@@ -11,7 +13,13 @@ $rows = [];
 
 if ($searchTerm !== '') {
     $like = '%' . $searchTerm . '%';
-    $stmt = $conn->prepare("SELECT c_id, c_fname, c_lname, c_phno FROM customer WHERE CONCAT_WS(' ', c_id, c_fname, c_lname, c_phno) LIKE ? ORDER BY c_id ASC");
+    $stmt = $conn->prepare(
+        "SELECT c.c_id, c.c_fname, c.c_lname, c.c_phno, c.blood_group, c.known_allergies,
+                (SELECT COUNT(*) FROM customer_allergies ca WHERE ca.c_id = c.c_id) AS allergy_count
+         FROM customer c
+         WHERE CONCAT_WS(' ', c.c_id, c.c_fname, c.c_lname, c.c_phno, COALESCE(c.blood_group, ''), COALESCE(c.known_allergies, '')) LIKE ?
+         ORDER BY c.c_id ASC"
+    );
     $stmt->bind_param('s', $like);
     $stmt->execute();
     $res = $stmt->get_result();
@@ -20,7 +28,11 @@ if ($searchTerm !== '') {
     }
     $stmt->close();
 } else {
-    $res = $conn->query('SELECT c_id, c_fname, c_lname, c_phno FROM customer ORDER BY c_id ASC');
+    $res = $conn->query(
+        'SELECT c.c_id, c.c_fname, c.c_lname, c.c_phno, c.blood_group, c.known_allergies,
+                (SELECT COUNT(*) FROM customer_allergies ca WHERE ca.c_id = c.c_id) AS allergy_count
+         FROM customer c ORDER BY c.c_id ASC'
+    );
     if ($res) {
         while ($r = $res->fetch_assoc()) {
             $rows[] = $r;
@@ -61,18 +73,37 @@ render_page_start('Customer Directory', 'pharmacist', $ename, 'Look up registere
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="pharm-cust-table" command="--sort" aria-description="Sortable"><span>First Name</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="pharm-cust-table" command="--sort" aria-description="Sortable"><span>Last Name</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="pharm-cust-table" command="--sort" aria-description="Sortable"><span>Phone Number</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
+          <th scope="col">Clinical Profile</th>
+          <th scope="col">History</th>
         </tr>
       </thead>
       <tbody>
         <?php if (empty($rows)): ?>
-          <tr data-empty-row><td colspan="4" class="empty-state">No matching customers found.</td></tr>
+          <tr data-empty-row><td colspan="6" class="empty-state">No matching customers found.</td></tr>
         <?php else: ?>
-          <?php foreach ($rows as $row): ?>
+          <?php foreach ($rows as $row):
+            $alCount = (int)($row['allergy_count'] ?? 0);
+          ?>
             <tr>
               <td class="num" data-value="<?= (int)$row['c_id'] ?>">#<?= (int)$row['c_id'] ?></td>
               <td><strong><?= e($row['c_fname']) ?></strong></td>
               <td><?= e($row['c_lname']) ?></td>
               <td class="num"><?= e($row['c_phno']) ?></td>
+              <td>
+                <?php if (!empty($row['blood_group'])): ?>
+                  <span class="badge badge-danger"><?= e($row['blood_group']) ?></span>
+                <?php endif; ?>
+                <?php if ($alCount > 0 || !empty($row['known_allergies'])): ?>
+                  <span class="badge badge-warning"><?= $alCount > 0 ? ($alCount . ' Allerg' . ($alCount === 1 ? 'y' : 'ies')) : 'Allergy' ?></span>
+                <?php else: ?>
+                  <span class="field-hint">No allergies</span>
+                <?php endif; ?>
+              </td>
+              <td>
+                <a class="btn btn-sm btn-secondary" href="patient-history.php?cid=<?= (int)$row['c_id'] ?>">
+                  <?= icon('history', 14) ?><span>History</span>
+                </a>
+              </td>
             </tr>
           <?php endforeach; ?>
         <?php endif; ?>

@@ -115,6 +115,18 @@ function nav_sections_for_role(string $role): array
                         'matches' => ['customer-view.php', 'customer-add.php', 'customer-update.php'],
                     ],
                     [
+                        'label' => 'Patient History',
+                        'href' => 'patient-history.php',
+                        'icon' => 'history',
+                        'matches' => ['patient-history.php'],
+                    ],
+                    [
+                        'label' => 'Doctors',
+                        'href' => 'doctor-view.php',
+                        'icon' => 'users',
+                        'matches' => ['doctor-view.php', 'doctor-add.php', 'doctor-update.php'],
+                    ],
+                    [
                         'label' => 'Loyalty Program',
                         'href' => 'loyalty.php',
                         'icon' => 'award',
@@ -160,6 +172,12 @@ function nav_sections_for_role(string $role): array
                         'href' => 'gstreport.php',
                         'icon' => 'percent',
                         'matches' => ['gstreport.php'],
+                    ],
+                    [
+                        'label' => 'Doctor Sales Report',
+                        'href' => 'doctor-report.php',
+                        'icon' => 'activity',
+                        'matches' => ['doctor-report.php'],
                     ],
                 ],
             ],
@@ -257,6 +275,12 @@ function nav_sections_for_role(string $role): array
                     'href' => 'pharm-customer-view.php',
                     'icon' => 'user-check',
                     'matches' => ['pharm-customer-view.php', 'pharm-customer.php'],
+                ],
+                [
+                    'label' => 'Patient History',
+                    'href' => 'patient-history.php',
+                    'icon' => 'history',
+                    'matches' => ['patient-history.php'],
                 ],
                 [
                     'label' => 'Loyalty Program',

@@ -49,6 +49,7 @@ $items = [];
 $payments = [];
 $verifiedRxForCust = [];
 $controlledEntries = [];
+$allergyConflicts = [];
 if ($sid > 0) {
     $stmt = $conn->prepare(
         "SELECT s.sale_id, s.c_id, s.rx_id, s.status,
@@ -71,7 +72,7 @@ if ($sid > 0) {
 
     if ($saleInfo) {
         $stmtItems = $conn->prepare(
-            "SELECT si.med_id, m.med_name, m.med_price,
+            "SELECT si.med_id, m.med_name, m.med_price, COALESCE(m.composition, '') AS composition,
                     COALESCE(m.drug_schedule, 'OTC') AS drug_schedule,
                     COALESCE(m.requires_rx, 0) AS requires_rx,
                     COALESCE(NULLIF(si.unit_price, 0), m.med_price) AS unit_price,
@@ -92,6 +93,7 @@ if ($sid > 0) {
         }
         $stmtItems->close();
         $payments = fetch_sale_payments($conn, $sid);
+        $allergyConflicts = check_customer_allergies($conn, (int)$saleInfo['c_id'], $items);
 
         $custId = (int)$saleInfo['c_id'];
         $stmtVrx = $conn->prepare("SELECT rx_id, doctor_name, doctor_reg_no, rx_date FROM prescriptions WHERE c_id = ? AND status = 'Verified' ORDER BY rx_id DESC");
@@ -146,6 +148,7 @@ render_page_start('Sales Invoice', 'pharmacist', $ename, $saleInfo ? ('GST Tax I
       'post' => $_SERVER['REQUEST_METHOD'] === 'POST' ? $_POST : [],
       'verified_rx_list' => $verifiedRxForCust,
       'controlled_entries' => $controlledEntries,
+      'allergy_conflicts' => $allergyConflicts,
   ]);
   ?>
 <?php endif; ?>
