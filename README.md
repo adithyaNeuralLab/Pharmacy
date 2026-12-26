@@ -1,8 +1,8 @@
 # Pharmacia — Pharmacy Management System (PHP & MySQL)
 
-**Current Version:** `v2.4.0`
+**Current Version:** `v2.5.0`
 
-A modern, responsive **Pharmacy & Drug Database Management System (DBMS)** built with **PHP**, **MySQL**, **HTML5**, **CSS3**, and **Vanilla JavaScript**. It provides role-based portals for **Administrators** and **Pharmacists** covering doctor & patient clinical profiles (prescriber directory, structured drug allergies, blocking POS allergy override modals with audit logging, patient medication history + 1-click repeat purchase, and doctor-wise referral sales reports), controlled-drug compliance (Schedule H/H1/X/NDPS Rx blocking, statutory H1 register & daily stock reconciliation), complete audit trail logging with JSON diffs, RFC 6238 TOTP 2FA, session inactivity timeout & single-session controls, password policies & admin temporary resets, pharmacy settings & branding, Indian GST tax-inclusive billing (HSN, CGST/SGST split, bill discounts, round-off), split multi-mode payments, GSTR-1 reporting, batch-wise FEFO inventory, barcode scanning, automatic reorder suggestions, supplier purchase orders, digital prescriptions, drug interaction checks, returns/refunds, customer loyalty rewards, and financial/expiry analytics.
+A modern, responsive **Pharmacy & Drug Database Management System (DBMS)** built with **PHP**, **MySQL**, **HTML5**, **CSS3**, and **Vanilla JavaScript**. It provides role-based portals for **Administrators** and **Pharmacists** covering an in-app notification center with scheduled CLI alerts & pure-PHP SMTP/mail daily digests, doctor & patient clinical profiles (prescriber directory, structured drug allergies, blocking POS allergy override modals with audit logging, patient medication history + 1-click repeat purchase, and doctor-wise referral sales reports), controlled-drug compliance (Schedule H/H1/X/NDPS Rx blocking, statutory H1 register & daily stock reconciliation), complete audit trail logging with JSON diffs, RFC 6238 TOTP 2FA, session inactivity timeout & single-session controls, password policies & admin temporary resets, pharmacy settings & branding, Indian GST tax-inclusive billing (HSN, CGST/SGST split, bill discounts, round-off), split multi-mode payments, GSTR-1 reporting, batch-wise FEFO inventory, barcode scanning, automatic reorder suggestions, supplier purchase orders, digital prescriptions, drug interaction checks, returns/refunds, customer loyalty rewards, and financial/expiry analytics.
 
 ---
 
@@ -11,6 +11,8 @@ A modern, responsive **Pharmacy & Drug Database Management System (DBMS)** built
 ### Clinical, Supply & POS Capabilities
 | Module | Pages | Functionality |
 | :--- | :--- | :--- |
+| **In-App Notification Center & Preferences** | `notifications-api.php`, `notification-preferences.php`, `adminmainpage.php`, `pharmmainpage.php` | Topbar bell icon with live unread badge and dropdown (Vanilla JS polls `notifications-api.php` every 60s and pauses when the tab is hidden), per-item Mark Read & Mark All Read (CSRF & RBAC/IDOR-protected), Dashboard **Alerts** widget for both roles, and per-user In-App vs Email Digest preference matrix. |
+| **Scheduled Daily Alerts & Email Digest** | `cron/daily_alerts.php`, `includes/mailer.php`, `settings.php` | CLI-only scheduled job (web access blocked via `PHP_SAPI`, `router.php`, and `cron/.htaccess`) generating deduplicated daily alerts for low stock, near expiry (30/60/90d), expired stock still on shelf, overdue POs, prescriptions pending > 24h, and customer refills due — plus pure-PHP `mail()` / direct SMTP socket (`STARTTLS`/`SSL`/`AUTH LOGIN`) daily admin digest and a **Send Test Email** button in Pharmacy Settings. |
 | **Doctors Directory & Referral Report** | `doctor-view.php`, `doctor-add.php`, `doctor-update.php`, `doctor-delete.php`, `doctor-report.php`, `prescriptions.php` | Admin-only prescribing physicians directory (`doctors` table: specialization, unique registration no., phone, clinic, optional commission %), searchable doctor selector on digital prescriptions, and date-range Doctor-Wise Sales & Referral Commission Report with CSV export. |
 | **Patient Clinical Profiles & Allergy Screening** | `customer-*.php`, `pharm-customer*.php`, `pos*.php`, `pharm-pos*.php`, `includes/pos_invoice.php` | Captures DOB, gender, blood group, chronic conditions, emergency contact, free-text known allergies, and structured `customer_allergies` (ingredient + `Mild`/`Moderate`/`Severe` severity). POS automatically triggers a blocking allergy alert modal if any cart medicine matches the patient's allergies, requiring an audited clinical override reason saved to `audit_log`. |
 | **Patient Medication History & Repeat Purchase** | `patient-history.php` | Shared printable clinical profile and reverse-chronological timeline of all past invoices, prescriptions, and dispensed medicines for any patient, featuring a **Repeat Last Purchase** action that loads the previous finalized cart into a new POS draft order using live FEFO stock allocation. |
@@ -69,13 +71,17 @@ PHARMACY/
 ├── assets/
 │   ├── css/app.css           # Unified responsive design system, dark mode & print styles
 │   └── js/app.js             # Drawer, table sort/filter, CSV export, theme toggle, modals & barcode scanner
+├── cron/
+│   ├── .htaccess             # Denies direct web access to scheduled CLI scripts
+│   └── daily_alerts.php      # CLI-only daily alerts generator (deduplicated) & Admin digest mailer
 ├── database/
 │   └── pharmacy.sql          # Full MySQL schema, triggers, stored procedures, functions & seed data
 ├── includes/
 │   ├── auth.php              # Session/cookie security, inactivity timeout, single-session checks, password policy, CSRF, currency & CSV helpers
 │   ├── icons.php             # Inline SVG icon helper
-│   ├── layout.php            # Shared page shell, sectioned sidebar navigation, topbar
-│   ├── pharmacy_helpers.php  # Audit log helper, settings, idempotent schema migrations, GST math, split payments, FEFO, interactions, loyalty, uploads
+│   ├── layout.php            # Shared page shell, sectioned sidebar navigation, topbar + notification bell
+│   ├── mailer.php            # Pure-PHP mail() & direct SMTP socket (STARTTLS/SSL/AUTH LOGIN) helper
+│   ├── pharmacy_helpers.php  # Audit log helper, settings, notifications, idempotent schema migrations, GST math, split payments, FEFO, interactions, loyalty, uploads
 │   ├── pos_invoice.php       # Shared transactional POS checkout processor & printable GST tax invoice renderer
 │   ├── totp.php              # Pure-PHP RFC 6238 TOTP & single-use backup code helpers (no Composer)
 │   └── footer.php            # Shared footer, delete confirmation, camera scanner & session-timeout warning <dialog>s
@@ -106,6 +112,8 @@ PHARMACY/
 ├── doctor-*.php              # Admin-only Prescribing Doctors directory CRUD
 ├── doctor-report.php         # Admin-only Doctor-Wise Sales & Referral Commission Report (CSV/Print)
 ├── patient-history.php       # Printable Patient Medication History timeline & Repeat Last Purchase into POS
+├── notifications-api.php     # Authenticated JSON endpoint for topbar notification polling & mark-read
+├── notification-preferences.php # Per-user In-App vs Email alert preferences & full notification inbox
 ├── prescription-file.php     # Authenticated, path-traversal-safe prescription file streamer
 ├── index.php                 # Entry redirect to login/dashboard
 ├── mainpage.php              # Admin login portal
@@ -141,7 +149,7 @@ PHARMACY/
 
 ## Database Objects (`database/pharmacy.sql`)
 
-- **Tables**: `settings`, `audit_log` (immutable JSON diff audit trail), `controlled_register` (statutory Schedule H1/X/NDPS dispensing ledger), `doctors` (prescribers directory with optional commission %), `customer_allergies` (structured ingredient allergies & severity), `employee`, `admin` (with `must_change_password`, `session_token`, `totp_secret`, `totp_enabled`, `totp_backup_codes`), `emplogin` (with `must_change_password`, `session_token`), `meds` (with `hsn_code`, `gst_percent`, `mrp`, `drug_schedule`, `requires_rx`), `med_batches`, `suppliers`, `purchase`, `purchase_orders`, `purchase_order_items`, `customer` (with `date_of_birth`, `gender`, `blood_group`, `known_allergies`, `chronic_conditions`, `emergency_contact`), `prescriptions` (with `doctor_id` FK & `doctor_reg_no`), `sales` (with GST, bill discount & round-off fields), `sales_items` (with per-line HSN, MRP, taxable, CGST & SGST), `sales_payments` (split payments), `drug_interactions`, `returns`, `loyalty_transactions`
+- **Tables**: `settings`, `notifications` (deduplicated daily & system alerts), `notification_preferences` (per-user in-app vs email toggles), `audit_log` (immutable JSON diff audit trail), `controlled_register` (statutory Schedule H1/X/NDPS dispensing ledger), `doctors` (prescribers directory with optional commission %), `customer_allergies` (structured ingredient allergies & severity), `employee`, `admin` (with `must_change_password`, `session_token`, `totp_secret`, `totp_enabled`, `totp_backup_codes`), `emplogin` (with `must_change_password`, `session_token`), `meds` (with `hsn_code`, `gst_percent`, `mrp`, `drug_schedule`, `requires_rx`), `med_batches`, `suppliers`, `purchase`, `purchase_orders`, `purchase_order_items`, `customer` (with `date_of_birth`, `gender`, `blood_group`, `known_allergies`, `chronic_conditions`, `emergency_contact`), `prescriptions` (with `doctor_id` FK & `doctor_reg_no`), `sales` (with GST, bill discount & round-off fields), `sales_items` (with per-line HSN, MRP, taxable, CGST & SGST), `sales_payments` (split payments), `drug_interactions`, `returns`, `loyalty_transactions`
 - **Triggers**:
   - `trg_sales_before_insert`: Auto-populates `s_date`, `s_time`, and default `total_amt`
   - `trg_purchase_after_insert` / `update` / `delete`: Keeps `meds.med_qty` synchronized with incoming stock batches
@@ -193,7 +201,7 @@ Run the automated PHP lint, security, and end-to-end integration test suite in [
 python tests/run_tests.py
 ```
 
-The test suite verifies PHP syntax across all PHP files, security headers & cookie flags, router blocking of sensitive files, CSRF enforcement (login, logout, and mutations), login rate limiting, bcrypt & legacy password migration, prescription & logo upload MIME/magic-byte validation & authenticated streaming, admin-only RBAC on Pharmacy Settings, GST Summary Report, Audit Trail, 2FA, Doctors CRUD & Doctor Sales Report, audit trail creation & CSV export, strong password policy & forced one-time temporary password reset, session inactivity timeout & single-active-session revocation, RFC 6238 TOTP 2FA (wrong code rejected, valid TOTP & backup codes accepted), controlled-drug schedule enforcement (blocking scheduled drugs without verified Rx, requiring H1/X/NDPS statutory fields, auto-writing `controlled_register`, verifying `h1-register.php` & daily reconciliation mismatch highlighting while keeping OTC flow unchanged), doctor & patient clinical profiles (allergy warning modal triggering in POS, blocking checkout without override reason, logging `allergy_override` in `audit_log`, patient medication history + Repeat Last Purchase draft loading, doctor-wise referral report & CSV export), tax-inclusive GST math (`5%`, `12%`, `18%`), bill discounts & round-off, split payment total enforcement, GSTR-1 CSV formula-safe export, XSS escaping, SQL injection resistance, FEFO batch allocation, loyalty earn/redeem, finalized-invoice immutability, Purchase Order locking, and Pharmacist RBAC/IDOR isolation.
+The test suite verifies PHP syntax across all PHP files, security headers & cookie flags, router blocking of sensitive files (including `/cron/daily_alerts.php` and `/cron/.htaccess`), CSRF enforcement (login, logout, and mutations), login rate limiting, bcrypt & legacy password migration, prescription & logo upload MIME/magic-byte validation & authenticated streaming, admin-only RBAC on Pharmacy Settings, GST Summary Report, Audit Trail, 2FA, Doctors CRUD & Doctor Sales Report, audit trail creation & CSV export, strong password policy & forced one-time temporary password reset, session inactivity timeout & single-active-session revocation, RFC 6238 TOTP 2FA (wrong code rejected, valid TOTP & backup codes accepted), controlled-drug schedule enforcement (blocking scheduled drugs without verified Rx, requiring H1/X/NDPS statutory fields, auto-writing `controlled_register`, verifying `h1-register.php` & daily reconciliation mismatch highlighting while keeping OTC flow unchanged), doctor & patient clinical profiles (allergy warning modal triggering in POS, blocking checkout without override reason, logging `allergy_override` in `audit_log`, patient medication history + Repeat Last Purchase draft loading, doctor-wise referral report & CSV export), in-app notification center & scheduled CLI cron alerts (`cron/daily_alerts.php` per-day deduplication across low-stock/near-expiry/expired/overdue-PO/pending-Rx alerts, HTTP 403 web block on cron, `notifications-api.php` RBAC/IDOR isolation & mark-read/mark-all-read, `notification-preferences.php` persistence, dashboard Alerts widgets & email settings validation), tax-inclusive GST math (`5%`, `12%`, `18%`), bill discounts & round-off, split payment total enforcement, GSTR-1 CSV formula-safe export, XSS escaping, SQL injection resistance, FEFO batch allocation, loyalty earn/redeem, finalized-invoice immutability, Purchase Order locking, and Pharmacist RBAC/IDOR isolation.
 
 ---
 
@@ -223,6 +231,7 @@ Sample seeded barcodes for testing POS / Inventory scanning: `8901010001015` (Pa
 | Branch | `release/v2.2.0` | v2.2.0 Audit Trail, password policy/resets, session timeout & Admin TOTP 2FA release branch |
 | Branch | `release/v2.3.0` | v2.3.0 Controlled-drug schedules, statutory H1/X/NDPS register & daily reconciliation release branch |
 | Branch | `release/v2.4.0` | v2.4.0 Doctor & patient clinical profiles, allergy screening/override audit, patient history & doctor sales report release branch |
+| Branch | `release/v2.5.0` | v2.5.0 In-app notification center, scheduled CLI daily alerts, pure-PHP SMTP/mail digests & dashboard alerts widgets release branch |
 | Tag | `v0.1.0` | Initial repository setup (`LICENSE`) |
 | Tag | `v1.0.0` | Modernized UI, security, SQL schema & baseline |
 | Tag | `v1.1.0` | Simplified navigation, POS/dashboard upgrades, pharmacist sales history & CSV export |
@@ -232,6 +241,7 @@ Sample seeded barcodes for testing POS / Inventory scanning: `8901010001015` (Pa
 | Tag | `v2.2.0` | Complete Audit Trail (`audit-log.php` + JSON diff + CSV), Change Password & one-time Admin temp resets, session inactivity timeout & single-session mode, pure-PHP RFC 6238 Admin TOTP 2FA |
 | Tag | `v2.3.0` | Controlled-drug compliance (`drug_schedule` OTC/G/H/H1/X/NDPS, POS Rx blocking, statutory `controlled_register` & `h1-register.php`, visual badges, daily stock reconciliation with mismatch alerts) |
 | Tag | `v2.4.0` | Doctor & patient clinical profiles (`doctors`, `customer_allergies`, extended `customer`, searchable Rx doctor picker, blocking POS allergy modal with audited override reason, printable `patient-history.php` + Repeat Last Purchase, Admin `doctor-report.php`) |
+| Tag | `v2.5.0` | In-app notification center & scheduled alerts (`notifications`, `notification_preferences`, topbar bell with 60s visibility-aware polling via `notifications-api.php`, CLI-only deduplicated `cron/daily_alerts.php`, pure-PHP `mail()`/SMTP socket mailer + test email in `settings.php`, `notification-preferences.php`, and Alerts widgets on both dashboards) |
 
 ---
 

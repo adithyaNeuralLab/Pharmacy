@@ -30,6 +30,17 @@ function default_pharmacy_settings(): array
         'expiry_alert_days' => '180',
         'session_timeout_minutes' => '20',
         'single_active_session' => '0',
+        'mail_enabled' => '0',
+        'mail_transport' => 'mail',
+        'mail_from_email' => 'noreply@pharmacia.local',
+        'mail_from_name' => 'Pharmacia Alerts',
+        'admin_alert_email' => 'admin@pharmacia.local',
+        'smtp_host' => '',
+        'smtp_port' => '587',
+        'smtp_encryption' => 'tls',
+        'smtp_username' => '',
+        'smtp_password' => '',
+        'refill_due_days' => '30',
     ];
 }
 
@@ -532,7 +543,56 @@ function ensure_clinical_profiles_schema(mysqli $conn): void
 }
 
 /**
- * Run all idempotent v2.1 / v2.2 / v2.3 / v2.4 schema checks in one call.
+ * Ensure `notifications` and `notification_preferences` tables exist (safe idempotent upgrade).
+ */
+function ensure_notifications_schema(mysqli $conn): void
+{
+    if (!empty($_SESSION['schema_notifications_ok'])) {
+        return;
+    }
+    try {
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `notifications` (
+              `id` BIGINT NOT NULL AUTO_INCREMENT,
+              `user_role` ENUM('admin', 'pharmacist', 'all') NOT NULL DEFAULT 'admin',
+              `user_id` INT DEFAULT NULL,
+              `type` VARCHAR(40) NOT NULL,
+              `title` VARCHAR(160) NOT NULL,
+              `message` TEXT NOT NULL,
+              `link` VARCHAR(255) DEFAULT NULL,
+              `dedupe_key` VARCHAR(120) DEFAULT NULL,
+              `alert_date` DATE DEFAULT NULL,
+              `is_read` TINYINT(1) NOT NULL DEFAULT 0,
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`id`),
+              KEY `idx_notif_role_read` (`user_role`, `user_id`, `is_read`, `created_at`),
+              KEY `idx_notif_dedupe` (`alert_date`, `dedupe_key`, `user_role`),
+              KEY `idx_notif_type` (`type`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `notification_preferences` (
+              `pref_id` INT NOT NULL AUTO_INCREMENT,
+              `user_role` ENUM('admin', 'pharmacist') NOT NULL,
+              `user_id` INT NOT NULL,
+              `alert_type` VARCHAR(40) NOT NULL,
+              `in_app_enabled` TINYINT(1) NOT NULL DEFAULT 1,
+              `email_enabled` TINYINT(1) NOT NULL DEFAULT 1,
+              `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              PRIMARY KEY (`pref_id`),
+              UNIQUE KEY `uq_notif_pref` (`user_role`, `user_id`, `alert_type`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $_SESSION['schema_notifications_ok'] = true;
+    } catch (Throwable $e) {
+        // Ignore if permissions prohibit DDL.
+    }
+}
+
+/**
+ * Run all idempotent v2.1 / v2.2 / v2.3 / v2.4 / v2.5 schema checks in one call.
  */
 function ensure_pharmacy_upgrade_schema(mysqli $conn): void
 {
@@ -542,6 +602,403 @@ function ensure_pharmacy_upgrade_schema(mysqli $conn): void
     ensure_audit_and_security_schema($conn);
     ensure_controlled_drug_schema($conn);
     ensure_clinical_profiles_schema($conn);
+    ensure_notifications_schema($conn);
+}
+
+/**
+ * Alert types catalog for the Notification Center, preferences, and daily CLI cron.
+ */
+function notification_alert_types(string $role = 'admin'): array
+{
+    $all = [
+        'low_stock' => [
+            'label' => 'Low-Stock Alerts',
+            'description' => 'Medicines at or below their minimum stock threshold.',
+            'badge' => 'badge-warning',
+            'roles' => ['admin', 'pharmacist'],
+            'default_in_app' => true,
+            'default_email' => true,
+        ],
+        'near_expiry' => [
+            'label' => 'Near-Expiry Batches (30 / 60 / 90 Days)',
+            'description' => 'In-stock batches expiring within 30, 60, or 90 days.',
+            'badge' => 'badge-warning',
+            'roles' => ['admin', 'pharmacist'],
+            'default_in_app' => true,
+            'default_email' => true,
+        ],
+        'expired_stock' => [
+            'label' => 'Expired Stock Still on Shelf',
+            'description' => 'Critical alert when expired batches still have quantity > 0.',
+            'badge' => 'badge-danger',
+            'roles' => ['admin', 'pharmacist'],
+            'default_in_app' => true,
+            'default_email' => true,
+        ],
+        'po_overdue' => [
+            'label' => 'Overdue Purchase Orders',
+            'description' => 'Draft or Ordered supplier POs past their expected delivery date.',
+            'badge' => 'badge-danger',
+            'roles' => ['admin'],
+            'default_in_app' => true,
+            'default_email' => true,
+        ],
+        'rx_pending' => [
+            'label' => 'Prescriptions Pending > 24 Hours',
+            'description' => 'Uploaded prescriptions waiting for verification for over 24 hours.',
+            'badge' => 'badge-info',
+            'roles' => ['admin', 'pharmacist'],
+            'default_in_app' => true,
+            'default_email' => true,
+        ],
+        'refill_due' => [
+            'label' => 'Customer Refills Due',
+            'description' => 'Chronic-care or repeat patients due for their next medication refill.',
+            'badge' => 'badge-info',
+            'roles' => ['admin', 'pharmacist'],
+            'default_in_app' => true,
+            'default_email' => true,
+        ],
+    ];
+
+    $out = [];
+    foreach ($all as $key => $meta) {
+        if ($role === 'all' || in_array($role, $meta['roles'], true)) {
+            $out[$key] = $meta;
+        }
+    }
+    return $out;
+}
+
+function notification_type_badge_class(string $type): string
+{
+    $map = [
+        'expired_stock' => 'badge-danger',
+        'po_overdue' => 'badge-danger',
+        'low_stock' => 'badge-warning',
+        'near_expiry' => 'badge-warning',
+        'rx_pending' => 'badge-info',
+        'refill_due' => 'badge-info',
+        'system' => 'badge-neutral',
+    ];
+    return $map[$type] ?? 'badge-neutral';
+}
+
+function notification_type_label(string $type): string
+{
+    $map = [
+        'expired_stock' => 'Expired Stock',
+        'po_overdue' => 'Overdue PO',
+        'low_stock' => 'Low Stock',
+        'near_expiry' => 'Near Expiry',
+        'rx_pending' => 'Rx Pending',
+        'refill_due' => 'Refill Due',
+        'system' => 'System',
+    ];
+    return $map[$type] ?? ucfirst(str_replace('_', ' ', $type));
+}
+
+/**
+ * Load notification preferences for a user merged over defaults.
+ */
+function get_user_notification_preferences(mysqli $conn, string $role, int $userId): array
+{
+    ensure_notifications_schema($conn);
+    $catalog = notification_alert_types($role);
+    $prefs = [];
+    foreach ($catalog as $type => $meta) {
+        $prefs[$type] = [
+            'in_app' => (bool)$meta['default_in_app'],
+            'email' => (bool)$meta['default_email'],
+        ];
+    }
+
+    if (!in_array($role, ['admin', 'pharmacist'], true) || $userId <= 0) {
+        return $prefs;
+    }
+
+    $stmt = $conn->prepare(
+        'SELECT alert_type, in_app_enabled, email_enabled
+         FROM notification_preferences
+         WHERE user_role = ? AND user_id = ?'
+    );
+    if ($stmt) {
+        $stmt->bind_param('si', $role, $userId);
+        $stmt->execute();
+        $res = $stmt->get_result();
+        while ($row = $res->fetch_assoc()) {
+            $t = (string)$row['alert_type'];
+            if (isset($prefs[$t])) {
+                $prefs[$t] = [
+                    'in_app' => ((int)$row['in_app_enabled'] === 1),
+                    'email' => ((int)$row['email_enabled'] === 1),
+                ];
+            }
+        }
+        $stmt->close();
+    }
+    return $prefs;
+}
+
+/**
+ * Persist notification preferences for the signed-in user atomically.
+ */
+function save_user_notification_preferences(mysqli $conn, string $role, int $userId, array $prefs): void
+{
+    if (!in_array($role, ['admin', 'pharmacist'], true) || $userId <= 0) {
+        return;
+    }
+    ensure_notifications_schema($conn);
+    $allowed = notification_alert_types($role);
+
+    $conn->begin_transaction();
+    try {
+        $stmt = $conn->prepare(
+            'INSERT INTO notification_preferences (user_role, user_id, alert_type, in_app_enabled, email_enabled)
+             VALUES (?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE in_app_enabled = VALUES(in_app_enabled), email_enabled = VALUES(email_enabled)'
+        );
+        if (!$stmt) {
+            throw new RuntimeException('Unable to prepare notification preferences update.');
+        }
+        foreach ($allowed as $type => $_meta) {
+            $inApp = !empty($prefs[$type]['in_app']) ? 1 : 0;
+            $email = !empty($prefs[$type]['email']) ? 1 : 0;
+            $stmt->bind_param('sisii', $role, $userId, $type, $inApp, $email);
+            $stmt->execute();
+        }
+        $stmt->close();
+        $conn->commit();
+    } catch (Throwable $e) {
+        $conn->rollback();
+        throw $e;
+    }
+}
+
+/**
+ * Insert a notification deduplicated per (user_role, user_id, dedupe_key, alert_date).
+ * Returns true if a new notification row was inserted, false if already existed today.
+ */
+function create_notification_once(
+    mysqli $conn,
+    string $userRole,
+    ?int $userId,
+    string $type,
+    string $title,
+    string $message,
+    ?string $link = null,
+    ?string $dedupeKey = null,
+    ?string $alertDate = null
+): bool {
+    ensure_notifications_schema($conn);
+    if (!in_array($userRole, ['admin', 'pharmacist', 'all'], true)) {
+        $userRole = 'admin';
+    }
+    $today = $alertDate ?: date('Y-m-d');
+    $cleanDedupe = $dedupeKey !== null ? substr(trim($dedupeKey), 0, 120) : null;
+
+    if ($cleanDedupe !== null && $cleanDedupe !== '') {
+        if ($userId === null) {
+            $stmtChk = $conn->prepare(
+                'SELECT id FROM notifications
+                 WHERE user_role = ? AND user_id IS NULL AND dedupe_key = ? AND alert_date = ?
+                 LIMIT 1'
+            );
+            if ($stmtChk) {
+                $stmtChk->bind_param('sss', $userRole, $cleanDedupe, $today);
+                $stmtChk->execute();
+                $exists = (bool)$stmtChk->get_result()->fetch_assoc();
+                $stmtChk->close();
+                if ($exists) {
+                    return false;
+                }
+            }
+        } else {
+            $stmtChk = $conn->prepare(
+                'SELECT id FROM notifications
+                 WHERE user_role = ? AND user_id = ? AND dedupe_key = ? AND alert_date = ?
+                 LIMIT 1'
+            );
+            if ($stmtChk) {
+                $stmtChk->bind_param('siss', $userRole, $userId, $cleanDedupe, $today);
+                $stmtChk->execute();
+                $exists = (bool)$stmtChk->get_result()->fetch_assoc();
+                $stmtChk->close();
+                if ($exists) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    $cleanType = substr(trim($type), 0, 40);
+    $cleanTitle = mb_substr(trim($title), 0, 160);
+    $cleanLink = $link !== null && trim($link) !== '' ? substr(trim($link), 0, 255) : null;
+
+    $stmtIns = $conn->prepare(
+        'INSERT INTO notifications (user_role, user_id, type, title, message, link, dedupe_key, alert_date, is_read)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)'
+    );
+    if (!$stmtIns) {
+        return false;
+    }
+    $stmtIns->bind_param('sissssss', $userRole, $userId, $cleanType, $cleanTitle, $message, $cleanLink, $cleanDedupe, $today);
+    $ok = $stmtIns->execute();
+    $stmtIns->close();
+    return $ok;
+}
+
+/**
+ * Fetch notifications visible to the signed-in user, honoring their in-app preferences.
+ */
+function fetch_user_notifications(
+    mysqli $conn,
+    string $role,
+    int $userId,
+    int $limit = 20,
+    bool $unreadOnly = false,
+    string $typeFilter = ''
+): array {
+    ensure_notifications_schema($conn);
+    $prefs = get_user_notification_preferences($conn, $role, $userId);
+    $disabledTypes = [];
+    foreach ($prefs as $t => $cfg) {
+        if (empty($cfg['in_app'])) {
+            $disabledTypes[] = $t;
+        }
+    }
+
+    $limit = max(1, min(100, $limit));
+    $where = ["((user_role = ? AND (user_id IS NULL OR user_id = ?)) OR (user_role = 'all' AND user_id IS NULL))"];
+    $types = 'si';
+    $params = [$role, $userId];
+
+    if ($unreadOnly) {
+        $where[] = 'is_read = 0';
+    }
+    if ($typeFilter !== '') {
+        $where[] = 'type = ?';
+        $types .= 's';
+        $params[] = $typeFilter;
+    }
+    if (!empty($disabledTypes)) {
+        $ph = implode(',', array_fill(0, count($disabledTypes), '?'));
+        $where[] = "type NOT IN ($ph)";
+        $types .= str_repeat('s', count($disabledTypes));
+        foreach ($disabledTypes as $dt) {
+            $params[] = $dt;
+        }
+    }
+
+    $sql = 'SELECT id, user_role, user_id, type, title, message, link, is_read, created_at
+            FROM notifications
+            WHERE ' . implode(' AND ', $where) . '
+            ORDER BY is_read ASC, created_at DESC, id DESC
+            LIMIT ?';
+    $types .= 'i';
+    $params[] = $limit;
+
+    $rows = [];
+    $stmt = $conn->prepare($sql);
+    if ($stmt) {
+        $stmt->bind_param($types, ...$params);
+        $stmt->execute();
+        $res = $stmt->get_result();
+        while ($row = $res->fetch_assoc()) {
+            $rows[] = $row;
+        }
+        $stmt->close();
+    }
+    return $rows;
+}
+
+/**
+ * Count unread notifications visible to the signed-in user (honoring in-app preferences).
+ */
+function count_unread_notifications(mysqli $conn, string $role, int $userId): int
+{
+    ensure_notifications_schema($conn);
+    $prefs = get_user_notification_preferences($conn, $role, $userId);
+    $disabledTypes = [];
+    foreach ($prefs as $t => $cfg) {
+        if (empty($cfg['in_app'])) {
+            $disabledTypes[] = $t;
+        }
+    }
+
+    $where = [
+        "((user_role = ? AND (user_id IS NULL OR user_id = ?)) OR (user_role = 'all' AND user_id IS NULL))",
+        'is_read = 0',
+    ];
+    $types = 'si';
+    $params = [$role, $userId];
+    if (!empty($disabledTypes)) {
+        $ph = implode(',', array_fill(0, count($disabledTypes), '?'));
+        $where[] = "type NOT IN ($ph)";
+        $types .= str_repeat('s', count($disabledTypes));
+        foreach ($disabledTypes as $dt) {
+            $params[] = $dt;
+        }
+    }
+
+    $sql = 'SELECT COUNT(*) AS cnt FROM notifications WHERE ' . implode(' AND ', $where);
+    $stmt = $conn->prepare($sql);
+    $cnt = 0;
+    if ($stmt) {
+        $stmt->bind_param($types, ...$params);
+        $stmt->execute();
+        $cnt = (int)($stmt->get_result()->fetch_assoc()['cnt'] ?? 0);
+        $stmt->close();
+    }
+    return $cnt;
+}
+
+/**
+ * Mark a single notification as read if and only if it belongs to the user/role (IDOR-safe).
+ */
+function mark_notification_read(mysqli $conn, int $notifId, string $role, int $userId): bool
+{
+    if ($notifId <= 0) {
+        return false;
+    }
+    ensure_notifications_schema($conn);
+    $stmt = $conn->prepare(
+        "UPDATE notifications
+         SET is_read = 1
+         WHERE id = ?
+           AND ((user_role = ? AND (user_id IS NULL OR user_id = ?)) OR (user_role = 'all' AND user_id IS NULL))
+         LIMIT 1"
+    );
+    if (!$stmt) {
+        return false;
+    }
+    $stmt->bind_param('isi', $notifId, $role, $userId);
+    $stmt->execute();
+    $affected = $stmt->affected_rows;
+    $stmt->close();
+    return $affected > 0;
+}
+
+/**
+ * Mark all notifications visible to the user/role as read.
+ */
+function mark_all_notifications_read(mysqli $conn, string $role, int $userId): int
+{
+    ensure_notifications_schema($conn);
+    $stmt = $conn->prepare(
+        "UPDATE notifications
+         SET is_read = 1
+         WHERE is_read = 0
+           AND ((user_role = ? AND (user_id IS NULL OR user_id = ?)) OR (user_role = 'all' AND user_id IS NULL))"
+    );
+    if (!$stmt) {
+        return 0;
+    }
+    $stmt->bind_param('si', $role, $userId);
+    $stmt->execute();
+    $affected = max(0, (int)$stmt->affected_rows);
+    $stmt->close();
+    return $affected;
 }
 
 /**
@@ -781,6 +1238,7 @@ function audit_sanitize_payload($data)
     $sensitive = [
         'password', 'a_password', 'e_pass', 'pwd', 'new_password', 'current_password',
         'confirm_password', 'totp_secret', 'totp_backup_codes', 'session_token', 'csrf_token',
+        'smtp_password',
     ];
     $out = [];
     foreach ($data as $k => $v) {

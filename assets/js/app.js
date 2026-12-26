@@ -27,6 +27,7 @@ document.addEventListener('DOMContentLoaded', () => {
   initFormValidation();
   initBarcodeTools();
   initSessionTimeoutMonitor();
+  initNotificationCenter();
 });
 
 function initThemeToggle() {
@@ -577,4 +578,239 @@ function initSessionTimeoutMonitor() {
       }
     }
   }, 1000);
+}
+
+function initNotificationCenter() {
+  const container = document.getElementById('notif-center');
+  const bellBtn = document.getElementById('notif-bell-btn');
+  const badge = document.getElementById('notif-unread-badge');
+  const dropdown = document.getElementById('notif-dropdown');
+  const listEl = document.getElementById('notif-dropdown-list');
+  const markAllBtn = document.getElementById('notif-mark-all-btn');
+  const csrfToken = document.body?.dataset?.csrfToken || '';
+  if (!container || !bellBtn || !dropdown || !listEl) return;
+
+  const POLL_INTERVAL_MS = 60000;
+  let pollTimer = null;
+  let isFetching = false;
+
+  const isSafeRelativeLink = (url) => {
+    if (!url || typeof url !== 'string') return false;
+    const trimmed = url.trim();
+    if (!trimmed || /^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.startsWith('//')) {
+      return false;
+    }
+    return true;
+  };
+
+  const updateBadge = (count) => {
+    const num = Math.max(0, parseInt(count || 0, 10) || 0);
+    if (!badge) return;
+    if (num <= 0) {
+      badge.hidden = true;
+      badge.textContent = '0';
+    } else {
+      badge.hidden = false;
+      badge.textContent = num > 99 ? '99+' : String(num);
+    }
+  };
+
+  const renderNotifications = (items) => {
+    listEl.textContent = '';
+    if (!Array.isArray(items) || items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'notif-empty';
+      empty.textContent = 'All caught up — no notifications right now.';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    items.forEach((n) => {
+      const row = document.createElement('div');
+      row.className = 'notif-item' + (n.is_read ? ' is-read' : ' is-unread');
+      row.setAttribute('role', 'listitem');
+
+      const top = document.createElement('div');
+      top.className = 'notif-item-top';
+
+      const pill = document.createElement('span');
+      pill.className = 'badge ' + (n.badge_class || 'badge-neutral');
+      pill.textContent = n.type_label || n.type || 'Alert';
+      top.appendChild(pill);
+
+      const ts = document.createElement('span');
+      ts.className = 'notif-time';
+      ts.textContent = (n.created_at || '').slice(0, 16);
+      top.appendChild(ts);
+      row.appendChild(top);
+
+      const title = document.createElement('div');
+      title.className = 'notif-item-title';
+      title.textContent = n.title || '';
+      row.appendChild(title);
+
+      const msg = document.createElement('div');
+      msg.className = 'notif-item-msg';
+      msg.textContent = n.message || '';
+      row.appendChild(msg);
+
+      const actions = document.createElement('div');
+      actions.className = 'notif-item-actions';
+
+      if (isSafeRelativeLink(n.link)) {
+        const a = document.createElement('a');
+        a.className = 'notif-open-link';
+        a.href = n.link;
+        a.textContent = 'Open';
+        a.addEventListener('click', () => {
+          if (!n.is_read) {
+            markSingleRead(n.id, true);
+          }
+        });
+        actions.appendChild(a);
+      }
+
+      if (!n.is_read) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'notif-read-btn';
+        btn.textContent = 'Mark read';
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          markSingleRead(n.id, false);
+        });
+        actions.appendChild(btn);
+      }
+
+      if (actions.childNodes.length > 0) {
+        row.appendChild(actions);
+      }
+      listEl.appendChild(row);
+    });
+  };
+
+  const fetchNotifications = async () => {
+    if (isFetching || document.hidden) return;
+    isFetching = true;
+    try {
+      const res = await fetch('notifications-api.php?limit=15', {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { 'Accept': 'application/json' },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && data.ok) {
+        updateBadge(data.unread_count);
+        renderNotifications(data.notifications);
+      }
+    } catch (e) {
+      // Ignore transient network errors during background polling
+    } finally {
+      isFetching = false;
+    }
+  };
+
+  const markSingleRead = async (id, keepalive) => {
+    try {
+      const fd = new FormData();
+      fd.append('csrf_token', csrfToken);
+      fd.append('action', 'mark_read');
+      fd.append('id', String(id));
+      const res = await fetch('notifications-api.php', {
+        method: 'POST',
+        body: fd,
+        credentials: 'same-origin',
+        keepalive: Boolean(keepalive),
+      });
+      if (!keepalive && res.ok) {
+        const data = await res.json();
+        if (data && data.ok) {
+          updateBadge(data.unread_count);
+          fetchNotifications();
+        }
+      }
+    } catch (e) {}
+  };
+
+  const markAllRead = async () => {
+    try {
+      const fd = new FormData();
+      fd.append('csrf_token', csrfToken);
+      fd.append('action', 'mark_all_read');
+      const res = await fetch('notifications-api.php', {
+        method: 'POST',
+        body: fd,
+        credentials: 'same-origin',
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.ok) {
+          updateBadge(data.unread_count);
+          fetchNotifications();
+        }
+      }
+    } catch (e) {}
+  };
+
+  const startPolling = () => {
+    stopPolling();
+    if (!document.hidden) {
+      pollTimer = setInterval(fetchNotifications, POLL_INTERVAL_MS);
+    }
+  };
+
+  const stopPolling = () => {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const closeDropdown = () => {
+    dropdown.hidden = true;
+    bellBtn.setAttribute('aria-expanded', 'false');
+  };
+
+  bellBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const willOpen = dropdown.hidden;
+    dropdown.hidden = !willOpen;
+    bellBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+    if (willOpen) {
+      fetchNotifications();
+    }
+  });
+
+  if (markAllBtn) {
+    markAllBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      markAllRead();
+    });
+  }
+
+  document.addEventListener('click', (e) => {
+    if (!dropdown.hidden && !container.contains(e.target)) {
+      closeDropdown();
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !dropdown.hidden) {
+      closeDropdown();
+      bellBtn.focus();
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopPolling();
+    } else {
+      fetchNotifications();
+      startPolling();
+    }
+  });
+
+  fetchNotifications();
+  startPolling();
 }

@@ -3,12 +3,14 @@ require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
 require_once __DIR__ . '/includes/pharmacy_helpers.php';
+require_once __DIR__ . '/includes/mailer.php';
 
 require_admin();
 ensure_pharmacy_upgrade_schema($conn);
 
 $settings = get_pharmacy_settings($conn, true);
 $error = '';
+$testMailNotice = '';
 
 /**
  * Safely delete a previously uploaded logo inside uploads/logos/.
@@ -40,6 +42,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } catch (Throwable $e) {
             $error = 'Could not remove pharmacy logo.';
         }
+    } elseif (isset($_POST['send_test_email'])) {
+        $toEmail = trim((string)($_POST['test_email_to'] ?? $settings['admin_alert_email'] ?? ''));
+        if (!mailer_is_valid_email($toEmail)) {
+            $error = 'Please enter a valid recipient email address for the test email.';
+        } else {
+            $pharmacyName = (string)($settings['pharmacy_name'] ?? 'Pharmacia');
+            $subject = '[' . $pharmacyName . '] Test Email from Pharmacia DBMS';
+            $textBody = "Hello,\n\nThis is a test email sent from {$pharmacyName} (Pharmacia DBMS) at " . date('Y-m-d H:i:s') . ".\n\nIf you received this message, your scheduled alerts and daily digest email configuration is working properly.\n";
+            $htmlBody = '<p>Hello,</p><p>This is a test email sent from <strong>' . htmlspecialchars($pharmacyName, ENT_QUOTES, 'UTF-8') . '</strong> (Pharmacia DBMS) at ' . htmlspecialchars(date('Y-m-d H:i:s'), ENT_QUOTES, 'UTF-8') . '.</p><p>If you received this message, your scheduled alerts and daily digest email configuration is working properly.</p>';
+
+            $resMail = send_pharmacy_email($conn, $toEmail, $subject, $textBody, $htmlBody, $settings);
+            audit_log('test_email_sent', 'settings', 'mail', null, [
+                'to' => $toEmail,
+                'transport' => $resMail['transport'],
+                'ok' => $resMail['ok'],
+                'error' => $resMail['ok'] ? '' : $resMail['error'],
+            ], $conn);
+
+            if ($resMail['ok']) {
+                $conn->close();
+                redirect_with_flash('settings.php', 'success', 'Test email sent successfully to ' . $toEmail . ' via ' . strtoupper($resMail['transport']) . '.');
+            } else {
+                $error = 'Test email failed (' . strtoupper($resMail['transport']) . '): ' . $resMail['error'];
+            }
+        }
     } elseif (isset($_POST['save_settings'])) {
         $oldSettingsSnapshot = $settings;
         $pharmacyName = trim((string)($_POST['pharmacy_name'] ?? ''));
@@ -55,6 +82,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $sessionTimeoutMinutes = (int)($_POST['session_timeout_minutes'] ?? ($settings['session_timeout_minutes'] ?? 20));
         $singleActiveSession = isset($_POST['single_active_session']) ? '1' : '0';
 
+        // Email & scheduled alerts settings (backward-compatible if form subset submitted)
+        $emailSectionPresent = isset($_POST['email_section_present']);
+        $mailEnabled = $emailSectionPresent
+            ? (isset($_POST['mail_enabled']) ? '1' : '0')
+            : (string)($settings['mail_enabled'] ?? '0');
+        $mailTransport = strtolower(trim((string)($_POST['mail_transport'] ?? ($settings['mail_transport'] ?? 'mail'))));
+        if (!in_array($mailTransport, ['mail', 'smtp'], true)) {
+            $mailTransport = 'mail';
+        }
+        $mailFromEmail = trim((string)($_POST['mail_from_email'] ?? ($settings['mail_from_email'] ?? 'noreply@pharmacia.local')));
+        $mailFromName = trim((string)($_POST['mail_from_name'] ?? ($settings['mail_from_name'] ?? 'Pharmacia Alerts')));
+        $adminAlertEmail = trim((string)($_POST['admin_alert_email'] ?? ($settings['admin_alert_email'] ?? 'admin@pharmacia.local')));
+        $smtpHost = trim((string)($_POST['smtp_host'] ?? ($settings['smtp_host'] ?? '')));
+        $smtpPort = (int)($_POST['smtp_port'] ?? ($settings['smtp_port'] ?? 587));
+        $smtpEncryption = strtolower(trim((string)($_POST['smtp_encryption'] ?? ($settings['smtp_encryption'] ?? 'tls'))));
+        if (!in_array($smtpEncryption, ['none', 'tls', 'ssl'], true)) {
+            $smtpEncryption = 'tls';
+        }
+        $smtpUsername = trim((string)($_POST['smtp_username'] ?? ($settings['smtp_username'] ?? '')));
+        $rawSmtpPass = (string)($_POST['smtp_password'] ?? '');
+        $clearSmtpPass = isset($_POST['clear_smtp_password']);
+        $smtpPassword = $clearSmtpPass
+            ? ''
+            : ($rawSmtpPass !== '' ? $rawSmtpPass : (string)($settings['smtp_password'] ?? ''));
+        $refillDueDays = (int)($_POST['refill_due_days'] ?? ($settings['refill_due_days'] ?? 30));
+
         // Preserve user input in form on validation failure
         $settings['pharmacy_name'] = $pharmacyName;
         $settings['pharmacy_address'] = $pharmacyAddress;
@@ -68,6 +121,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $settings['expiry_alert_days'] = (string)$expiryAlertDays;
         $settings['session_timeout_minutes'] = (string)$sessionTimeoutMinutes;
         $settings['single_active_session'] = $singleActiveSession;
+        $settings['mail_enabled'] = $mailEnabled;
+        $settings['mail_transport'] = $mailTransport;
+        $settings['mail_from_email'] = $mailFromEmail;
+        $settings['mail_from_name'] = $mailFromName;
+        $settings['admin_alert_email'] = $adminAlertEmail;
+        $settings['smtp_host'] = $smtpHost;
+        $settings['smtp_port'] = (string)$smtpPort;
+        $settings['smtp_encryption'] = $smtpEncryption;
+        $settings['smtp_username'] = $smtpUsername;
+        $settings['refill_due_days'] = (string)$refillDueDays;
 
         if ($pharmacyName === '' || mb_strlen($pharmacyName) > 120) {
             $error = 'Pharmacy Name is required and must be 120 characters or fewer.';
@@ -81,6 +144,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $error = 'Expiry-alert days must be between 1 and 3,650 days.';
         } elseif ($sessionTimeoutMinutes < 1 || $sessionTimeoutMinutes > 480) {
             $error = 'Session inactivity timeout must be between 1 and 480 minutes.';
+        } elseif ($refillDueDays < 7 || $refillDueDays > 365) {
+            $error = 'Customer refill-due reminder interval must be between 7 and 365 days.';
+        } elseif ($mailFromEmail !== '' && !mailer_is_valid_email($mailFromEmail)) {
+            $error = 'Invalid Sender (From) Email address.';
+        } elseif ($adminAlertEmail !== '' && !mailer_is_valid_email($adminAlertEmail)) {
+            $error = 'Invalid Admin Digest Email address.';
+        } elseif ($smtpPort < 1 || $smtpPort > 65535) {
+            $error = 'SMTP Port must be between 1 and 65535.';
         } else {
             $newLogoPath = null;
             $oldLogoPath = (string)($oldSettingsSnapshot['logo_path'] ?? '');
@@ -102,6 +173,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'expiry_alert_days' => (string)$expiryAlertDays,
                     'session_timeout_minutes' => (string)$sessionTimeoutMinutes,
                     'single_active_session' => $singleActiveSession,
+                    'mail_enabled' => $mailEnabled,
+                    'mail_transport' => $mailTransport,
+                    'mail_from_email' => mb_substr($mailFromEmail, 0, 120),
+                    'mail_from_name' => mb_substr($mailFromName, 0, 120),
+                    'admin_alert_email' => mb_substr($adminAlertEmail, 0, 120),
+                    'smtp_host' => mb_substr($smtpHost, 0, 160),
+                    'smtp_port' => (string)$smtpPort,
+                    'smtp_encryption' => $smtpEncryption,
+                    'smtp_username' => mb_substr($smtpUsername, 0, 160),
+                    'smtp_password' => $smtpPassword,
+                    'refill_due_days' => (string)$refillDueDays,
                 ];
                 if ($newLogoPath !== null) {
                     $toSave['logo_path'] = $newLogoPath;
@@ -228,6 +310,91 @@ render_page_start('Pharmacy Settings', 'admin', (string)$_SESSION['user'], 'Conf
         </div>
       </div>
 
+      <hr style="border:0;border-block-start:1px solid var(--border-color);margin-block:1.5rem;">
+      <input type="hidden" name="email_section_present" value="1">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;margin-block-end:1rem;">
+        <div>
+          <h3 style="margin:0;font-size:1rem;">Email Alerts &amp; Daily Digest Configuration</h3>
+          <p class="field-hint" style="margin:0.2rem 0 0;">Used by <code>cron/daily_alerts.php</code> to send daily digest emails (pure PHP <code>mail()</code> or direct SMTP socket).</p>
+        </div>
+        <a href="notification-preferences.php" class="btn btn-ghost btn-sm"><?= icon('bell', 15) ?><span>Notification Preferences</span></a>
+      </div>
+
+      <div class="form-grid">
+        <div class="form-field">
+          <label class="checkbox-inline" for="mail_enabled" style="margin-block-start: 1.35rem;">
+            <input type="checkbox" id="mail_enabled" name="mail_enabled" value="1"<?= ($settings['mail_enabled'] ?? '0') === '1' ? ' checked' : '' ?>>
+            <span>Enable Daily Digest Emails</span>
+          </label>
+          <span class="field-hint">Master toggle for automated alert emails from scheduled cron runs.</span>
+        </div>
+
+        <div class="form-field">
+          <label for="mail_transport">Email Transport</label>
+          <select id="mail_transport" name="mail_transport">
+            <option value="mail"<?= ($settings['mail_transport'] ?? 'mail') === 'mail' ? ' selected' : '' ?>>PHP Built-in mail()</option>
+            <option value="smtp"<?= ($settings['mail_transport'] ?? 'mail') === 'smtp' ? ' selected' : '' ?>>Direct SMTP Socket (TLS / SSL / Auth)</option>
+          </select>
+        </div>
+
+        <div class="form-field">
+          <label for="admin_alert_email">Admin Digest Recipient Email</label>
+          <input type="email" id="admin_alert_email" name="admin_alert_email" maxlength="120" value="<?= e($settings['admin_alert_email'] ?? '') ?>" placeholder="admin@pharmacy.com">
+        </div>
+
+        <div class="form-field">
+          <label for="refill_due_days">Refill-Due Reminder Interval (Days)</label>
+          <input type="number" id="refill_due_days" name="refill_due_days" min="7" max="365" value="<?= e($settings['refill_due_days'] ?? '30') ?>">
+          <span class="field-hint">Flag repeat/chronic patients after this many days since last purchase.</span>
+        </div>
+
+        <div class="form-field">
+          <label for="mail_from_email">Sender (From) Email</label>
+          <input type="email" id="mail_from_email" name="mail_from_email" maxlength="120" value="<?= e($settings['mail_from_email'] ?? '') ?>" placeholder="noreply@pharmacy.com">
+        </div>
+
+        <div class="form-field">
+          <label for="mail_from_name">Sender (From) Display Name</label>
+          <input type="text" id="mail_from_name" name="mail_from_name" maxlength="120" value="<?= e($settings['mail_from_name'] ?? '') ?>" placeholder="Pharmacia Alerts">
+        </div>
+
+        <div class="form-field">
+          <label for="smtp_host">SMTP Host</label>
+          <input type="text" id="smtp_host" name="smtp_host" maxlength="160" value="<?= e($settings['smtp_host'] ?? '') ?>" placeholder="smtp.gmail.com">
+        </div>
+
+        <div class="form-field">
+          <label for="smtp_port">SMTP Port</label>
+          <input type="number" id="smtp_port" name="smtp_port" min="1" max="65535" value="<?= e($settings['smtp_port'] ?? '587') ?>">
+          <span class="field-hint">Usually 587 (STARTTLS), 465 (SSL), or 25 (None).</span>
+        </div>
+
+        <div class="form-field">
+          <label for="smtp_encryption">SMTP Encryption</label>
+          <select id="smtp_encryption" name="smtp_encryption">
+            <option value="tls"<?= ($settings['smtp_encryption'] ?? 'tls') === 'tls' ? ' selected' : '' ?>>STARTTLS (TLS)</option>
+            <option value="ssl"<?= ($settings['smtp_encryption'] ?? 'tls') === 'ssl' ? ' selected' : '' ?>>Implicit SSL / SMTPS</option>
+            <option value="none"<?= ($settings['smtp_encryption'] ?? 'tls') === 'none' ? ' selected' : '' ?>>None (Plain / Local Relay)</option>
+          </select>
+        </div>
+
+        <div class="form-field">
+          <label for="smtp_username">SMTP Username</label>
+          <input type="text" id="smtp_username" name="smtp_username" maxlength="160" autocomplete="off" value="<?= e($settings['smtp_username'] ?? '') ?>" placeholder="Optional for authenticated SMTP">
+        </div>
+
+        <div class="form-field">
+          <label for="smtp_password">SMTP Password / App Password</label>
+          <input type="password" id="smtp_password" name="smtp_password" maxlength="160" autocomplete="new-password" placeholder="<?= !empty($settings['smtp_password']) ? 'Saved (leave blank to keep)' : 'Enter SMTP password' ?>">
+          <?php if (!empty($settings['smtp_password'])): ?>
+            <label class="checkbox-inline" style="min-block-size:28px;font-size:0.8rem;">
+              <input type="checkbox" name="clear_smtp_password" value="1">
+              <span>Clear saved SMTP password</span>
+            </label>
+          <?php endif; ?>
+        </div>
+      </div>
+
       <div class="form-actions">
         <button type="submit" name="save_settings" value="1" class="btn btn-primary">
           <?= icon('check', 16) ?><span>Save Settings</span>
@@ -235,6 +402,23 @@ render_page_start('Pharmacy Settings', 'admin', (string)$_SESSION['user'], 'Conf
         <a href="adminmainpage.php" class="btn btn-secondary">Back to Dashboard</a>
       </div>
     </form>
+
+    <!-- Send Test Email Bar -->
+    <div style="margin-block-start:1.25rem;padding-block-start:1.15rem;border-block-start:1px solid var(--border-color);">
+      <form method="post" action="settings.php" class="form-grid" style="align-items:end;">
+        <?= csrf_field() ?>
+        <div class="form-field">
+          <label for="test_email_to">Send Test Email To</label>
+          <input type="email" id="test_email_to" name="test_email_to" value="<?= e($settings['admin_alert_email'] ?? '') ?>" placeholder="admin@pharmacy.com" required>
+          <span class="field-hint">Save settings above first, then send a test email using the saved transport.</span>
+        </div>
+        <div class="form-field">
+          <button type="submit" name="send_test_email" value="1" class="btn btn-secondary">
+            <?= icon('mail', 16) ?><span>Send Test Email</span>
+          </button>
+        </div>
+      </form>
+    </div>
 
     <?php if ($hasLogo): ?>
       <div class="settings-logo-bar">

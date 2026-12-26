@@ -10,6 +10,8 @@ CREATE DATABASE IF NOT EXISTS `pharmacy`
 USE `pharmacy`;
 
 SET FOREIGN_KEY_CHECKS = 0;
+DROP TABLE IF EXISTS `notification_preferences`;
+DROP TABLE IF EXISTS `notifications`;
 DROP TABLE IF EXISTS `customer_allergies`;
 DROP TABLE IF EXISTS `controlled_register`;
 DROP TABLE IF EXISTS `audit_log`;
@@ -482,6 +484,39 @@ CREATE TABLE `controlled_register` (
     ON DELETE RESTRICT ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- ----------------------------------------------------------------------------
+-- 17. In-App Notifications & User Notification Preferences
+-- ----------------------------------------------------------------------------
+CREATE TABLE `notifications` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `user_role` ENUM('admin', 'pharmacist', 'all') NOT NULL DEFAULT 'admin',
+  `user_id` INT DEFAULT NULL,
+  `type` VARCHAR(40) NOT NULL,
+  `title` VARCHAR(160) NOT NULL,
+  `message` TEXT NOT NULL,
+  `link` VARCHAR(255) DEFAULT NULL,
+  `dedupe_key` VARCHAR(120) DEFAULT NULL,
+  `alert_date` DATE DEFAULT NULL,
+  `is_read` TINYINT(1) NOT NULL DEFAULT 0,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_notif_role_read` (`user_role`, `user_id`, `is_read`, `created_at`),
+  KEY `idx_notif_dedupe` (`alert_date`, `dedupe_key`, `user_role`),
+  KEY `idx_notif_type` (`type`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `notification_preferences` (
+  `pref_id` INT NOT NULL AUTO_INCREMENT,
+  `user_role` ENUM('admin', 'pharmacist') NOT NULL,
+  `user_id` INT NOT NULL,
+  `alert_type` VARCHAR(40) NOT NULL,
+  `in_app_enabled` TINYINT(1) NOT NULL DEFAULT 1,
+  `email_enabled` TINYINT(1) NOT NULL DEFAULT 1,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`pref_id`),
+  UNIQUE KEY `uq_notif_pref` (`user_role`, `user_id`, `alert_type`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- ============================================================================
 -- Triggers
 -- ============================================================================
@@ -745,7 +780,18 @@ INSERT INTO `settings` (`setting_key`, `setting_value`) VALUES
 ('low_stock_threshold', '50'),
 ('expiry_alert_days', '180'),
 ('session_timeout_minutes', '20'),
-('single_active_session', '0');
+('single_active_session', '0'),
+('mail_enabled', '0'),
+('mail_transport', 'mail'),
+('mail_from_email', 'noreply@pharmacia.local'),
+('mail_from_name', 'Pharmacia Alerts'),
+('admin_alert_email', 'admin@pharmacia.local'),
+('smtp_host', ''),
+('smtp_port', '587'),
+('smtp_encryption', 'tls'),
+('smtp_username', ''),
+('smtp_password', ''),
+('refill_due_days', '30');
 
 INSERT INTO `employee` (`e_id`, `e_fname`, `e_lname`, `bdate`, `e_age`, `e_sex`, `e_type`, `e_jdate`, `e_sal`, `e_phno`, `e_mail`, `e_add`) VALUES
 (1, 'Admin', 'Manager', '1990-05-14', 35, 'Male', 'Manager', '2021-01-10', 65000.00, '9876500001', 'admin@pharmacia.local', 'Main Pharmacy Block, Puttur'),
@@ -890,3 +936,6 @@ INSERT INTO `loyalty_transactions` (`c_id`, `sale_id`, `tx_type`, `points`, `des
 
 INSERT INTO `controlled_register` (`entry_date`, `sale_id`, `med_id`, `drug_schedule`, `batch_no`, `qty_dispensed`, `patient_name`, `patient_age`, `patient_address`, `doctor_name`, `doctor_reg_no`, `pharmacist_id`, `balance_after`) VALUES
 (CURDATE(), 3, 105, 'H1', 'BCH-105A', 2, 'Meera Pai', 41, 'Main Road, Puttur, Karnataka', 'Dr. Shreya Kamath', 'KMC-51904', 2, 110);
+
+INSERT INTO `notifications` (`user_role`, `user_id`, `type`, `title`, `message`, `link`, `dedupe_key`, `alert_date`, `is_read`) VALUES
+('all', NULL, 'system', 'Notification Center Active', 'Configure in-app and daily email alert preferences from Notification Preferences or schedule cron/daily_alerts.php.', 'notification-preferences.php', 'welcome:v250', DATE_SUB(CURDATE(), INTERVAL 1 DAY), 0);

@@ -90,6 +90,10 @@ if ($resSales) {
     }
 }
 
+$adminUid = (int)($_SESSION['admin_id'] ?? 1);
+$dashboardAlerts = fetch_user_notifications($conn, 'admin', $adminUid, 6, false);
+$dashboardUnreadAlerts = count_unread_notifications($conn, 'admin', $adminUid);
+
 $headerBtn = '<a href="pos1.php" class="btn btn-primary btn-sm">' . icon('plus', 16) . '<span>New Sale</span></a>';
 render_page_start('Admin Dashboard', 'admin', (string)$_SESSION['user'], 'Overview of inventory health, sales activity, and alerts', $headerBtn);
 ?>
@@ -161,6 +165,44 @@ render_page_start('Admin Dashboard', 'admin', (string)$_SESSION['user'], 'Overvi
       <span>Screen drug combinations</span>
     </span>
   </a>
+</section>
+
+<section class="card" aria-label="Alerts widget" style="margin-block-end: 1.25rem;">
+  <div class="card-header">
+    <div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap;">
+      <h2 class="card-title"><?= icon('bell', 18) ?> Alerts</h2>
+      <?php if ($dashboardUnreadAlerts > 0): ?>
+        <span class="badge badge-danger"><?= (int)$dashboardUnreadAlerts ?> unread</span>
+      <?php else: ?>
+        <span class="badge badge-success">All caught up</span>
+      <?php endif; ?>
+    </div>
+    <a href="notification-preferences.php" class="btn btn-ghost btn-sm">Preferences &amp; All Alerts</a>
+  </div>
+
+  <?php if (empty($dashboardAlerts)): ?>
+    <p class="empty-state" style="padding:1.25rem 1rem;">No active alerts right now. Scheduled alerts from <code>cron/daily_alerts.php</code> will appear here.</p>
+  <?php else: ?>
+    <div class="alerts-widget-list">
+      <?php foreach ($dashboardAlerts as $al):
+        $isUnread = ((int)$al['is_read'] === 0);
+      ?>
+        <div class="alerts-widget-item<?= $isUnread ? ' is-unread' : '' ?>">
+          <div style="min-inline-size:0;flex:1;">
+            <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;margin-block-end:0.2rem;">
+              <span class="badge <?= e(notification_type_badge_class((string)$al['type'])) ?>"><?= e(notification_type_label((string)$al['type'])) ?></span>
+              <span class="field-hint"><?= e(substr((string)$al['created_at'], 0, 16)) ?></span>
+            </div>
+            <strong><?= e($al['title']) ?></strong>
+            <div class="field-hint"><?= e($al['message']) ?></div>
+          </div>
+          <?php if (!empty($al['link'])): ?>
+            <a href="<?= e($al['link']) ?>" class="btn btn-sm btn-secondary">Open</a>
+          <?php endif; ?>
+        </div>
+      <?php endforeach; ?>
+    </div>
+  <?php endif; ?>
 </section>
 
 <div class="dashboard-split" style="margin-block-end: 1.25rem;">

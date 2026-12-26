@@ -2,8 +2,10 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/pharmacy_helpers.php';
 
 require_pharmacist();
+ensure_pharmacy_upgrade_schema($conn);
 $ename = get_pharmacist_name($conn);
 $eid = (int)$_SESSION['user'];
 
@@ -40,6 +42,9 @@ if ($res = $conn->query('SELECT med_id, med_name, med_qty, category, med_price, 
         $recentMeds[] = $r;
     }
 }
+
+$dashboardAlerts = fetch_user_notifications($conn, 'pharmacist', $eid, 6, false);
+$dashboardUnreadAlerts = count_unread_notifications($conn, 'pharmacist', $eid);
 
 $headerBtn = '<a href="pharm-pos1.php" class="btn btn-primary btn-sm">' . icon('plus', 16) . '<span>New Sale</span></a>';
 render_page_start('Pharmacist Dashboard', 'pharmacist', $ename, 'Dispensing counter, quick medicine lookup, and customer billing', $headerBtn);
@@ -106,6 +111,44 @@ render_page_start('Pharmacist Dashboard', 'pharmacist', $ename, 'Dispensing coun
       <span>Review &amp; reprint receipts</span>
     </span>
   </a>
+</section>
+
+<section class="card" aria-label="Alerts widget" style="margin-block-end: 1.25rem;">
+  <div class="card-header">
+    <div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap;">
+      <h2 class="card-title"><?= icon('bell', 18) ?> Alerts</h2>
+      <?php if ($dashboardUnreadAlerts > 0): ?>
+        <span class="badge badge-danger"><?= (int)$dashboardUnreadAlerts ?> unread</span>
+      <?php else: ?>
+        <span class="badge badge-success">All caught up</span>
+      <?php endif; ?>
+    </div>
+    <a href="notification-preferences.php" class="btn btn-ghost btn-sm">Preferences &amp; All Alerts</a>
+  </div>
+
+  <?php if (empty($dashboardAlerts)): ?>
+    <p class="empty-state" style="padding:1.25rem 1rem;">No active alerts right now. Counter alerts for low stock, expiry, pending prescriptions, and refills will appear here.</p>
+  <?php else: ?>
+    <div class="alerts-widget-list">
+      <?php foreach ($dashboardAlerts as $al):
+        $isUnread = ((int)$al['is_read'] === 0);
+      ?>
+        <div class="alerts-widget-item<?= $isUnread ? ' is-unread' : '' ?>">
+          <div style="min-inline-size:0;flex:1;">
+            <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;margin-block-end:0.2rem;">
+              <span class="badge <?= e(notification_type_badge_class((string)$al['type'])) ?>"><?= e(notification_type_label((string)$al['type'])) ?></span>
+              <span class="field-hint"><?= e(substr((string)$al['created_at'], 0, 16)) ?></span>
+            </div>
+            <strong><?= e($al['title']) ?></strong>
+            <div class="field-hint"><?= e($al['message']) ?></div>
+          </div>
+          <?php if (!empty($al['link'])): ?>
+            <a href="<?= e($al['link']) ?>" class="btn btn-sm btn-secondary">Open</a>
+          <?php endif; ?>
+        </div>
+      <?php endforeach; ?>
+    </div>
+  <?php endif; ?>
 </section>
 
 <div class="dashboard-split">

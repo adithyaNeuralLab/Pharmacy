@@ -2283,6 +2283,172 @@ dialog.modal-dialog::backdrop {
   margin-block-start: 0.5rem;
 }
 
+/* ==========================================================================
+   Topbar Notification Center & Dashboard Alerts Widget
+   ========================================================================== */
+
+.notif-center {
+  position: relative;
+}
+
+.notif-bell-btn {
+  position: relative;
+}
+
+.notif-unread-badge {
+  position: absolute;
+  inset-block-start: -4px;
+  inset-inline-end: -4px;
+  min-inline-size: 18px;
+  block-size: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #ffffff;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--bg-surface);
+}
+
+.notif-dropdown {
+  position: absolute;
+  inset-block-start: calc(100% + 0.5rem);
+  inset-inline-end: 0;
+  inline-size: min(380px, calc(100vw - 1.5rem));
+  max-block-size: 75dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  z-index: 60;
+  overflow: hidden;
+}
+
+.notif-dropdown[hidden] {
+  display: none;
+}
+
+.notif-dropdown-header,
+.notif-dropdown-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.65rem 0.9rem;
+  background: var(--bg-surface-alt);
+  border-block-end: 1px solid var(--border-color);
+}
+
+.notif-dropdown-footer {
+  border-block-end: 0;
+  border-block-start: 1px solid var(--border-color);
+  justify-content: center;
+}
+
+.notif-dropdown-list {
+  overflow-y: auto;
+  max-block-size: 420px;
+  display: flex;
+  flex-direction: column;
+}
+
+.notif-empty {
+  padding: 1.4rem 1rem;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 0.86rem;
+}
+
+.notif-item {
+  padding: 0.75rem 0.95rem;
+  border-block-end: 1px solid var(--border-color);
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.notif-item:last-child {
+  border-block-end: 0;
+}
+
+.notif-item.is-unread {
+  background: var(--accent-soft);
+}
+
+.notif-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.notif-time {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.notif-item-title {
+  font-size: 0.87rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.notif-item-msg {
+  font-size: 0.81rem;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.notif-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-block-start: 0.25rem;
+}
+
+.notif-open-link,
+.notif-read-btn {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--accent-text);
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.notif-open-link:hover,
+.notif-read-btn:hover {
+  text-decoration: underline;
+}
+
+.alerts-widget-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.alerts-widget-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.7rem 0.85rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface-alt);
+}
+
+.alerts-widget-item.is-unread {
+  border-inline-start: 3px solid var(--accent);
+}
+
 @media (forced-colors: active) {
   .nav-link.is-active,
   .chip-btn[aria-pressed="true"],

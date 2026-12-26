@@ -191,6 +191,12 @@ function nav_sections_for_role(string $role): array
                         'matches' => ['settings.php'],
                     ],
                     [
+                        'label' => 'Notification Prefs',
+                        'href' => 'notification-preferences.php',
+                        'icon' => 'bell',
+                        'matches' => ['notification-preferences.php'],
+                    ],
+                    [
                         'label' => 'Audit Trail',
                         'href' => 'audit-log.php',
                         'icon' => 'activity',
@@ -300,6 +306,12 @@ function nav_sections_for_role(string $role): array
             'heading' => 'Account',
             'items' => [
                 [
+                    'label' => 'Notification Prefs',
+                    'href' => 'notification-preferences.php',
+                    'icon' => 'bell',
+                    'matches' => ['notification-preferences.php'],
+                ],
+                [
                     'label' => 'Change Password',
                     'href' => 'change-password.php',
                     'icon' => 'lock',
@@ -323,6 +335,15 @@ function render_page_start(string $title, string $role, string $userLabel, strin
     $sessionTimeoutSec = get_session_timeout_seconds($GLOBALS['conn'] ?? null);
     $GLOBALS['PHARMACIA_LOGOUT_HREF'] = $logoutHref;
     $flash = get_flash();
+    $initialUnreadNotifs = 0;
+    if (isset($GLOBALS['conn']) && $GLOBALS['conn'] instanceof mysqli && function_exists('count_unread_notifications')) {
+        $notifUserId = $role === 'admin' ? (int)($_SESSION['admin_id'] ?? 1) : (int)($_SESSION['user'] ?? 0);
+        try {
+            $initialUnreadNotifs = count_unread_notifications($GLOBALS['conn'], $role, $notifUserId);
+        } catch (Throwable $e) {
+            $initialUnreadNotifs = 0;
+        }
+    }
     ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -419,6 +440,31 @@ function render_page_start(string $title, string $role, string $userLabel, strin
           <?php if ($headerActions !== ''): ?>
             <div class="page-header-actions"><?= $headerActions ?></div>
           <?php endif; ?>
+          <div class="notif-center" id="notif-center">
+            <button type="button"
+                    class="icon-btn notif-bell-btn"
+                    id="notif-bell-btn"
+                    aria-label="Notifications"
+                    aria-haspopup="true"
+                    aria-expanded="false"
+                    aria-controls="notif-dropdown"
+                    title="Notification Center">
+              <?= icon('bell', 18) ?>
+              <span class="notif-unread-badge" id="notif-unread-badge"<?= $initialUnreadNotifs <= 0 ? ' hidden' : '' ?>><?= $initialUnreadNotifs > 99 ? '99+' : (int)$initialUnreadNotifs ?></span>
+            </button>
+            <div class="notif-dropdown" id="notif-dropdown" role="region" aria-label="Notifications" hidden>
+              <div class="notif-dropdown-header">
+                <strong>Notifications</strong>
+                <button type="button" class="btn btn-ghost btn-sm" id="notif-mark-all-btn">Mark all read</button>
+              </div>
+              <div class="notif-dropdown-list" id="notif-dropdown-list" role="list">
+                <div class="notif-empty">Loading notifications...</div>
+              </div>
+              <div class="notif-dropdown-footer">
+                <a href="notification-preferences.php" class="btn btn-ghost btn-sm">Preferences &amp; All Alerts</a>
+              </div>
+            </div>
+          </div>
           <button type="button" class="icon-btn" id="theme-toggle" aria-label="Toggle color theme" title="Toggle light/dark theme">
             <span class="theme-icon-sun"><?= icon('sun', 18) ?></span>
             <span class="theme-icon-moon"><?= icon('moon', 18) ?></span>

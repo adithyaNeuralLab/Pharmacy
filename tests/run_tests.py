@@ -89,6 +89,8 @@ def run_static_checks(php_exe: str) -> None:
     assert "CREATE TABLE `controlled_register`" in sql_text, "Missing controlled_register table in pharmacy.sql"
     assert "CREATE TABLE `doctors`" in sql_text, "Missing doctors table in pharmacy.sql"
     assert "CREATE TABLE `customer_allergies`" in sql_text, "Missing customer_allergies table in pharmacy.sql"
+    assert "CREATE TABLE `notifications`" in sql_text, "Missing notifications table in pharmacy.sql"
+    assert "CREATE TABLE `notification_preferences`" in sql_text, "Missing notification_preferences table in pharmacy.sql"
     assert "`blood_group`" in sql_text and "`known_allergies`" in sql_text and "`chronic_conditions`" in sql_text, "Missing clinical profile columns in pharmacy.sql"
     assert "`drug_schedule`" in sql_text and "'NDPS'" in sql_text, "Missing drug_schedule ENUM in pharmacy.sql"
     assert "`hsn_code`" in sql_text and "`gst_percent`" in sql_text and "`mrp`" in sql_text, "Missing GST/HSN/MRP columns in pharmacy.sql"
@@ -96,9 +98,13 @@ def run_static_checks(php_exe: str) -> None:
     assert (ROOT / "uploads" / ".htaccess").is_file(), "Missing uploads/.htaccess"
     assert (ROOT / "uploads" / "prescriptions" / ".htaccess").is_file(), "Missing uploads/prescriptions/.htaccess"
     assert (ROOT / "uploads" / "logos" / ".htaccess").is_file(), "Missing uploads/logos/.htaccess"
+    assert (ROOT / "cron" / ".htaccess").is_file(), "Missing cron/.htaccess"
+    cron_text = (ROOT / "cron" / "daily_alerts.php").read_text(encoding="utf-8")
+    assert "PHP_SAPI !== 'cli'" in cron_text, "cron/daily_alerts.php must refuse web execution!"
     js_text = (ROOT / "assets" / "js" / "app.js").read_text(encoding="utf-8")
     assert "/^[=+\\-@\\t\\r]/" in js_text, "Missing CSV formula injection sanitization in app.js"
     assert "initSessionTimeoutMonitor" in js_text, "Missing session timeout monitor in app.js"
+    assert "initNotificationCenter" in js_text and "visibilitychange" in js_text, "Missing notification polling/visibility pause in app.js"
     auth_text = (ROOT / "includes" / "auth.php").read_text(encoding="utf-8")
     assert "function csv_safe_cell" in auth_text, "Missing server-side csv_safe_cell helper in includes/auth.php"
 
@@ -120,7 +126,7 @@ def run_static_checks(php_exe: str) -> None:
     print(f"      Passed ({len(php_files)} PHP files linted, static & CLI security checks OK).")
 
 
-def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
+def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> None:
     def sql_scalar(query: str) -> str:
         res = subprocess.run(db_conn_cmd + ["-N", "-B", "-e", query], capture_output=True, text=True, check=True)
         return res.stdout.strip()
@@ -130,9 +136,13 @@ def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
     # ------------------------------------------------------------------
     print("[2/5] Testing security headers, router blocks & access controls...")
     anon = requests.Session()
-    for blocked in ["/.env", "/database/pharmacy.sql", "/uploads/prescriptions/.gitkeep", "/uploads/logos/.gitkeep", "/includes/auth.php", "/router.php"]:
+    for blocked in ["/.env", "/database/pharmacy.sql", "/uploads/prescriptions/.gitkeep", "/uploads/logos/.gitkeep", "/includes/auth.php", "/cron/daily_alerts.php", "/cron/.htaccess", "/router.php"]:
         r = anon.get(base_url + blocked, allow_redirects=False)
         assert r.status_code == 403, f"Expected 403 for {blocked}, got {r.status_code}"
+
+    # Unauthenticated notifications API must return 401 JSON
+    r_napi_anon = anon.get(base_url + "/notifications-api.php", allow_redirects=False)
+    assert r_napi_anon.status_code == 401, f"Unauthenticated /notifications-api.php returned {r_napi_anon.status_code}"
 
     r_login = anon.get(base_url + "/mainpage.php")
     assert r_login.status_code == 200
@@ -152,6 +162,7 @@ def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
         "/audit-log.php", "/change-password.php", "/security-2fa.php",
         "/h1-register.php", "/controlled-reconciliation.php",
         "/doctor-view.php", "/doctor-add.php", "/doctor-report.php", "/patient-history.php",
+        "/notification-preferences.php",
         "/stockreport.php", "/expiryreport.php",
     ]
     for path in protected:
@@ -1078,6 +1089,127 @@ def run_suite(base_url: str, db_conn_cmd: list[str]) -> None:
     assert r_ph_del_doc.status_code in (302, 303), "Pharmacist was able to POST to doctor-delete.php!"
     assert sql_scalar(f"SELECT COUNT(*) FROM doctors WHERE doctor_id = {new_doc_id}") == "1"
 
+    # ------------------------------------------------------------------
+    # 9. In-App Notification Center, Scheduled CLI Cron Alerts, Deduplication,
+    #    Web Block on Cron, Preferences, Dashboard Alerts Widget & Email Settings
+    # ------------------------------------------------------------------
+    print("[9/9] Testing notification center, CLI daily_alerts deduplication, cron web block & preferences...")
+
+    # Web access to cron/daily_alerts.php must be 403 even for authenticated Admin
+    r_cron_web = admin.get(base_url + "/cron/daily_alerts.php", allow_redirects=False)
+    assert r_cron_web.status_code == 403, f"Authenticated Admin accessed /cron/daily_alerts.php ({r_cron_web.status_code})!"
+
+    # Seed conditions so all daily alert categories trigger cleanly
+    sql_scalar(
+        "INSERT INTO purchase_orders (sup_id, order_date, expected_date, status, total_cost, notes, created_by) "
+        "VALUES (201, DATE_SUB(CURDATE(), INTERVAL 10 DAY), DATE_SUB(CURDATE(), INTERVAL 3 DAY), 'Ordered', 500.00, 'Overdue PO test', 'admin')"
+    )
+    sql_scalar(
+        "INSERT INTO med_batches (med_id, sup_id, batch_no, mfg_date, exp_date, batch_qty, unit_cost) "
+        "VALUES (101, 201, 'BCH-TEST-EXPIRED', DATE_SUB(CURDATE(), INTERVAL 400 DAY), DATE_SUB(CURDATE(), INTERVAL 10 DAY), 5, 10.00)"
+    )
+    sql_scalar(
+        "INSERT INTO med_batches (med_id, sup_id, batch_no, mfg_date, exp_date, batch_qty, unit_cost) "
+        "VALUES (101, 201, 'BCH-TEST-NEAR20', DATE_SUB(CURDATE(), INTERVAL 300 DAY), DATE_ADD(CURDATE(), INTERVAL 20 DAY), 8, 10.00)"
+    )
+    sql_scalar(
+        "INSERT INTO prescriptions (c_id, doctor_name, rx_date, notes, status, created_at) "
+        "VALUES (403, 'Dr. Delayed', DATE_SUB(CURDATE(), INTERVAL 2 DAY), 'Pending > 24h test', 'Pending', DATE_SUB(NOW(), INTERVAL 36 HOUR))"
+    )
+
+    # 1st CLI cron run creates deduplicated notifications
+    cron_cmd = [php_exe, str(ROOT / "cron" / "daily_alerts.php"), "--no-email", "--json"]
+    res_cron1 = subprocess.run(cron_cmd, cwd=str(ROOT), capture_output=True, text=True)
+    assert res_cron1.returncode == 0, f"cron/daily_alerts.php failed: {res_cron1.stdout}\n{res_cron1.stderr}"
+    cron1_data = json.loads(res_cron1.stdout)
+    assert cron1_data["created"] > 0, f"Expected cron run 1 to create notifications: {cron1_data}"
+    for req_type in ("low_stock", "near_expiry", "expired_stock", "po_overdue", "rx_pending"):
+        assert cron1_data["by_type"].get(req_type, 0) >= 1, f"Missing expected alert type '{req_type}': {cron1_data}"
+
+    notif_count_after_1 = int(sql_scalar("SELECT COUNT(*) FROM notifications"))
+
+    # 2nd CLI cron run on the same day MUST create 0 duplicates!
+    res_cron2 = subprocess.run(cron_cmd, cwd=str(ROOT), capture_output=True, text=True)
+    assert res_cron2.returncode == 0, f"cron/daily_alerts.php 2nd run failed: {res_cron2.stdout}\n{res_cron2.stderr}"
+    cron2_data = json.loads(res_cron2.stdout)
+    assert cron2_data["created"] == 0, f"Duplicate notifications created on 2nd run! {cron2_data}"
+    assert cron2_data["skipped_duplicate"] > 0, f"Expected skipped_duplicate > 0 on 2nd run: {cron2_data}"
+    assert int(sql_scalar("SELECT COUNT(*) FROM notifications")) == notif_count_after_1
+
+    # Notifications JSON API (Admin vs Pharmacist RBAC & IDOR isolation)
+    r_adm_api = admin.get(base_url + "/notifications-api.php")
+    assert r_adm_api.status_code == 200
+    adm_api = r_adm_api.json()
+    assert adm_api["ok"] is True and adm_api["unread_count"] > 0
+    po_notifs = [n for n in adm_api["notifications"] if n["type"] == "po_overdue"]
+    assert len(po_notifs) >= 1, "Admin did not receive po_overdue notification"
+    admin_po_notif_id = po_notifs[0]["id"]
+
+    r_ph_api = ph.get(base_url + "/notifications-api.php")
+    assert r_ph_api.status_code == 200
+    ph_api = r_ph_api.json()
+    assert all(n["type"] != "po_overdue" for n in ph_api["notifications"]), "Pharmacist saw Admin-only po_overdue alert!"
+
+    # Pharmacist cannot mark Admin-only notification as read (IDOR check)
+    p_ph_dash = ph.get(base_url + "/pharmmainpage.php")
+    assert "notif-bell-btn" in p_ph_dash.text and 'aria-label="Alerts widget"' in p_ph_dash.text
+    r_ph_idor = ph.post(base_url + "/notifications-api.php", data={
+        "csrf_token": extract_csrf(p_ph_dash.text),
+        "action": "mark_read",
+        "id": str(admin_po_notif_id),
+    })
+    assert r_ph_idor.status_code == 200 and r_ph_idor.json().get("updated") is False, "Pharmacist marked Admin-only notification read!"
+
+    # Admin marks single notification read, then marks all read
+    p_adm_dash = admin.get(base_url + "/adminmainpage.php")
+    assert "notif-bell-btn" in p_adm_dash.text and 'aria-label="Alerts widget"' in p_adm_dash.text
+    adm_csrf_dash = extract_csrf(p_adm_dash.text)
+    unread_before = adm_api["unread_count"]
+    r_mr1 = admin.post(base_url + "/notifications-api.php", data={
+        "csrf_token": adm_csrf_dash,
+        "action": "mark_read",
+        "id": str(admin_po_notif_id),
+    })
+    assert r_mr1.status_code == 200 and r_mr1.json()["updated"] is True
+    assert r_mr1.json()["unread_count"] == unread_before - 1
+
+    r_mr_all = admin.post(base_url + "/notifications-api.php", data={
+        "csrf_token": adm_csrf_dash,
+        "action": "mark_all_read",
+    })
+    assert r_mr_all.status_code == 200 and r_mr_all.json()["unread_count"] == 0
+
+    # Notification preferences page (Admin & Pharmacist)
+    p_pref = admin.get(base_url + "/notification-preferences.php")
+    assert p_pref.status_code == 200 and "Notification Delivery Preferences" in p_pref.text
+    r_pref_save = admin.post(base_url + "/notification-preferences.php", data={
+        "csrf_token": extract_csrf(p_pref.text),
+        "in_app[low_stock]": "1",
+        "in_app[near_expiry]": "1",
+        "in_app[expired_stock]": "1",
+        "in_app[po_overdue]": "1",
+        "in_app[rx_pending]": "1",
+        "email[low_stock]": "1",
+        "email[expired_stock]": "1",
+        "save_preferences": "1",
+    })
+    assert "Notification preferences saved" in r_pref_save.text
+    assert sql_scalar("SELECT in_app_enabled FROM notification_preferences WHERE user_role='admin' AND alert_type='refill_due' LIMIT 1") == "0"
+    assert sql_scalar("SELECT email_enabled FROM notification_preferences WHERE user_role='admin' AND alert_type='po_overdue' LIMIT 1") == "0"
+
+    p_ph_pref = ph.get(base_url + "/notification-preferences.php")
+    assert p_ph_pref.status_code == 200 and "po_overdue" not in p_ph_pref.text
+
+    # Settings page renders Email/SMTP configuration + Send Test Email validation
+    p_set_mail = admin.get(base_url + "/settings.php")
+    assert "Send Test Email" in p_set_mail.text and "smtp_host" in p_set_mail.text
+    r_bad_test_mail = admin.post(base_url + "/settings.php", data={
+        "csrf_token": extract_csrf(p_set_mail.text),
+        "test_email_to": "not-an-email",
+        "send_test_email": "1",
+    })
+    assert "valid recipient email" in r_bad_test_mail.text
+
     print("ALL SECURITY & INTEGRATION TESTS PASSED!")
 
 
@@ -1109,7 +1241,7 @@ def main() -> int:
             if db_pass:
                 db_cmd.append(f"--password={db_pass}")
             db_cmd.append(db_name)
-            run_suite(base_url, db_cmd)
+            run_suite(base_url, db_cmd, php_exe)
         finally:
             srv.terminate()
             srv.wait(timeout=5)
@@ -1118,7 +1250,7 @@ def main() -> int:
         if db_pass:
             db_cmd.append(f"--password={db_pass}")
         db_cmd.append(db_name)
-        run_suite(base_url, db_cmd)
+        run_suite(base_url, db_cmd, php_exe)
 
     return 0
 

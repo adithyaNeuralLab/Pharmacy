@@ -10,7 +10,7 @@ $decoded = rawurldecode($uriPath);
 // Block path traversal and sensitive directories/files
 if (
     strpos($decoded, '..') !== false
-    || preg_match('#^/(?:\.git|\.env|uploads/|database/|includes/|installer/|tests/|router\.php$|config\.php$)#i', $decoded)
+    || preg_match('#^/(?:\.git|\.env|uploads/|database/|includes/|installer/|tests/|cron/|router\.php$|config\.php$)#i', $decoded)
     || preg_match('#/\.(?:htaccess|htpasswd|gitkeep|env)#i', $decoded)
     || preg_match('#\.(?:sql|md|ps1|cs|exe|log|bak|ini)$#i', $decoded)
 ) {
