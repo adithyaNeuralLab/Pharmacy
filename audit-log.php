@@ -3,6 +3,7 @@ require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
 require_once __DIR__ . '/includes/pharmacy_helpers.php';
+require_once __DIR__ . '/includes/analytics_helpers.php';
 
 require_admin();
 ensure_pharmacy_upgrade_schema($conn);
@@ -274,9 +275,10 @@ render_page_start('Audit Trail', 'admin', (string)$_SESSION['user'], 'Immutable 
       <input type="search" id="f-q" name="q" value="<?= e($searchQ) ?>" placeholder="Search action, ID, IP...">
     </div>
 
-    <div class="form-field span-full" style="flex-direction: row; gap: 0.55rem; flex-wrap: wrap;">
+    <div class="form-field span-full" style="flex-direction: row; gap: 0.55rem; flex-wrap: wrap; align-items: center;">
       <button type="submit" class="btn btn-primary btn-sm"><?= icon('search', 15) ?><span>Apply Filters</span></button>
       <a href="audit-log.php" class="btn btn-secondary btn-sm">Reset</a>
+      <?= render_date_range_presets('audit-log.php', array_filter(['user' => $filterUser, 'action' => $filterAction, 'entity' => $filterEntity, 'q' => $searchQ], fn ($v) => $v !== ''), $startDate, $endDate) ?>
     </div>
   </form>
 </section>

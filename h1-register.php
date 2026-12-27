@@ -3,6 +3,7 @@ require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
 require_once __DIR__ . '/includes/pharmacy_helpers.php';
+require_once __DIR__ . '/includes/analytics_helpers.php';
 
 $auth = require_authenticated($conn);
 ensure_pharmacy_upgrade_schema($conn);
@@ -140,8 +141,9 @@ render_page_start('Schedule H1 & Controlled Register', $auth['role'], $auth['lab
     </div>
     <div class="form-field" style="flex-direction: row; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
       <button type="submit" class="btn btn-primary">Filter Register</button>
-      <a class="btn btn-ghost btn-sm" href="h1-register.php?start=<?= e(date('Y-m-d')) ?>&end=<?= e(date('Y-m-d')) ?>&schedule=<?= e($scheduleFilter) ?>">Today</a>
-      <a class="btn btn-ghost btn-sm" href="h1-register.php?start=<?= e(date('Y-m-d', strtotime('-30 days'))) ?>&end=<?= e(date('Y-m-d')) ?>&schedule=<?= e($scheduleFilter) ?>">Last 30 Days</a>
+    </div>
+    <div class="form-field span-full">
+      <?= render_date_range_presets('h1-register.php', ['schedule' => $scheduleFilter], $start, $end) ?>
     </div>
   </form>
 </section>

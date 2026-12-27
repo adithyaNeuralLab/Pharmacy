@@ -3,6 +3,7 @@ require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
 require_once __DIR__ . '/includes/pharmacy_helpers.php';
+require_once __DIR__ . '/includes/analytics_helpers.php';
 
 require_admin();
 ensure_pharmacy_upgrade_schema($conn);
@@ -258,10 +259,9 @@ render_page_start('GST Summary Report', 'admin', (string)$_SESSION['user'], 'GST
 
     <div class="form-field" style="flex-direction: row; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
       <button type="submit" name="submit" value="1" class="btn btn-primary">Generate GST Report</button>
-      <a class="btn btn-ghost btn-sm" href="gstreport.php?start=<?= e(date('Y-m-d', strtotime('-7 days'))) ?>&end=<?= e(date('Y-m-d')) ?>">Last 7 Days</a>
-      <a class="btn btn-ghost btn-sm" href="gstreport.php?start=<?= e(date('Y-m-d', strtotime('-30 days'))) ?>&end=<?= e(date('Y-m-d')) ?>">Last 30 Days</a>
-      <a class="btn btn-ghost btn-sm" href="gstreport.php?start=<?= e(date('Y-m-01')) ?>&end=<?= e(date('Y-m-d')) ?>">This Month</a>
-      <a class="btn btn-ghost btn-sm" href="gstreport.php?start=<?= e(date('Y-m-d', strtotime('-90 days'))) ?>&end=<?= e(date('Y-m-d')) ?>">Last 90 Days</a>
+    </div>
+    <div class="form-field span-full">
+      <?= render_date_range_presets('gstreport.php', [], $start, $end) ?>
     </div>
   </form>
 </section>

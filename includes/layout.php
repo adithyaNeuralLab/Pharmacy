@@ -144,6 +144,12 @@ function nav_sections_for_role(string $role): array
                 'heading' => 'Analytics & Alerts',
                 'items' => [
                     [
+                        'label' => 'Insights & P&L',
+                        'href' => 'insights.php',
+                        'icon' => 'chart',
+                        'matches' => ['insights.php'],
+                    ],
+                    [
                         'label' => 'Reorder Suggestions',
                         'href' => 'reorder-suggestions.php',
                         'icon' => 'sparkles',
@@ -299,6 +305,12 @@ function nav_sections_for_role(string $role): array
                     'href' => 'pharm-sales.php',
                     'icon' => 'receipt',
                     'matches' => ['pharm-sales.php'],
+                ],
+                [
+                    'label' => 'My Performance',
+                    'href' => 'pharm-performance.php',
+                    'icon' => 'chart',
+                    'matches' => ['pharm-performance.php'],
                 ],
             ],
         ],

@@ -2,8 +2,12 @@
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
+require_once __DIR__ . '/includes/analytics_helpers.php';
 
 require_admin();
+
+// Compute 14-day demand forecasts (30/60/90d moving average + weekly seasonality)
+$forecastMap = analytics_compute_demand_forecasts($conn, 14);
 
 // Load suppliers and fallback default supplier
 $suppliers = [];
@@ -29,10 +33,16 @@ if ($res = $conn->query($sql)) {
     while ($r = $res->fetch_assoc()) {
         $supId = (int)($r['last_sup_id'] ?: $defaultSupId);
         $unitCost = $r['last_unit_cost'] !== null ? (float)$r['last_unit_cost'] : round((float)$r['med_price'] * 0.65, 2);
-        $suggestedQty = max((int)$r['reorder_qty'], ((int)$r['min_stock'] * 2) - (int)$r['med_qty']);
+        $fc = $forecastMap[(int)$r['med_id']] ?? ['forecast_14d' => 0, 'forecast_daily' => 0.0, 'seasonality_factor' => 1.0, 'days_remaining' => null, 'suggested_reorder' => 0];
+        $forecast14d = (int)$fc['forecast_14d'];
+        $suggestedQty = max((int)$r['reorder_qty'], ((int)$r['min_stock'] * 2) - (int)$r['med_qty'], (int)$fc['suggested_reorder']);
         $r['sup_id'] = $supId;
         $r['sup_name'] = $suppliers[$supId] ?? 'No Supplier';
         $r['unit_cost'] = $unitCost;
+        $r['forecast_14d'] = $forecast14d;
+        $r['forecast_daily'] = (float)$fc['forecast_daily'];
+        $r['seasonality_factor'] = (float)$fc['seasonality_factor'];
+        $r['days_remaining'] = $fc['days_remaining'];
         $r['suggested_qty'] = $suggestedQty;
         $r['est_total'] = round($unitCost * $suggestedQty, 2);
         $suggestions[] = $r;
@@ -200,6 +210,7 @@ render_page_start('Automatic Reorder Suggestions', 'admin', (string)$_SESSION['u
         <tr>
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="reorder-table" command="--sort" aria-description="Sortable"><span>Medicine</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="reorder-table" command="--sort" aria-description="Sortable"><span>Current / Min</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
+          <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="reorder-table" command="--sort" aria-description="Sortable"><span>Forecast need for next 14 days</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="reorder-table" command="--sort" aria-description="Sortable"><span>Preferred Supplier</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="reorder-table" command="--sort" aria-description="Sortable"><span>Suggested Qty</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="reorder-table" command="--sort" aria-description="Sortable"><span>Est. Total</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
@@ -208,7 +219,7 @@ render_page_start('Automatic Reorder Suggestions', 'admin', (string)$_SESSION['u
       </thead>
       <tbody>
         <?php if (empty($suggestions)): ?>
-          <tr data-empty-row><td colspan="6" class="empty-state">All medicines are above their minimum stock thresholds.</td></tr>
+          <tr data-empty-row><td colspan="7" class="empty-state">All medicines are above their minimum stock thresholds.</td></tr>
         <?php else: ?>
           <?php foreach ($suggestions as $row):
             $cur = (int)$row['med_qty'];
@@ -221,6 +232,13 @@ render_page_start('Automatic Reorder Suggestions', 'admin', (string)$_SESSION['u
               </td>
               <td class="num" data-value="<?= $cur ?>">
                 <span class="badge <?= $cur <= 0 ? 'badge-danger' : 'badge-warning' ?>"><?= $cur ?> / <?= $min ?></span>
+              </td>
+              <td class="num" data-value="<?= (int)$row['forecast_14d'] ?>">
+                <strong><?= (int)$row['forecast_14d'] ?></strong> units
+                <div class="field-hint">
+                  <?= e(number_format((float)$row['forecast_daily'], 2)) ?>/day (&times;<?= e(number_format((float)$row['seasonality_factor'], 2)) ?>)
+                  <?php if ($row['days_remaining'] !== null): ?>&bull; ~<?= e(number_format((float)$row['days_remaining'], 0)) ?>d left<?php endif; ?>
+                </div>
               </td>
               <td><?= e($row['sup_name']) ?></td>
               <td class="num" data-value="<?= (int)$row['suggested_qty'] ?>"><strong><?= (int)$row['suggested_qty'] ?></strong> units</td>

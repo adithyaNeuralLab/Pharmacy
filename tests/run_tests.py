@@ -105,6 +105,10 @@ def run_static_checks(php_exe: str) -> None:
     assert "/^[=+\\-@\\t\\r]/" in js_text, "Missing CSV formula injection sanitization in app.js"
     assert "initSessionTimeoutMonitor" in js_text, "Missing session timeout monitor in app.js"
     assert "initNotificationCenter" in js_text and "visibilitychange" in js_text, "Missing notification polling/visibility pause in app.js"
+    charts_js = (ROOT / "assets" / "js" / "charts.js").read_text(encoding="utf-8")
+    charts_js_no_ns = charts_js.replace("http://www.w3.org/2000/svg", "")
+    assert "PharmaciaCharts" in charts_js and "http://" not in charts_js_no_ns and "https://" not in charts_js_no_ns, "charts.js must be self-contained without CDN links"
+    assert (ROOT / "includes" / "analytics_helpers.php").is_file(), "Missing includes/analytics_helpers.php"
     auth_text = (ROOT / "includes" / "auth.php").read_text(encoding="utf-8")
     assert "function csv_safe_cell" in auth_text, "Missing server-side csv_safe_cell helper in includes/auth.php"
 
@@ -162,7 +166,7 @@ def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> No
         "/audit-log.php", "/change-password.php", "/security-2fa.php",
         "/h1-register.php", "/controlled-reconciliation.php",
         "/doctor-view.php", "/doctor-add.php", "/doctor-report.php", "/patient-history.php",
-        "/notification-preferences.php",
+        "/notification-preferences.php", "/insights.php", "/pharm-performance.php",
         "/stockreport.php", "/expiryreport.php",
     ]
     for path in protected:
@@ -577,8 +581,8 @@ def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> No
     r = ph.post(base_url + "/mainpage1.php", data={"csrf_token": extract_csrf(p.text), "uname": "pharmacist", "pwd": "pharma123", "submit": "1"})
     assert "Pharmacist Dashboard" in r.text
 
-    # Pharmacist blocked from Admin pages (including Settings, GST Report, Audit Log, Admin 2FA, Doctors & Doctor Sales Report)
-    for admin_only in ["/adminmainpage.php", "/employee-view.php", "/purchase-orders.php", "/salesreport.php", "/gstreport.php", "/settings.php", "/audit-log.php", "/security-2fa.php", "/pos1.php", "/inventory-add.php", "/doctor-view.php", "/doctor-add.php", "/doctor-update.php?id=1", "/doctor-report.php"]:
+    # Pharmacist blocked from Admin pages (including Settings, GST Report, Audit Log, Admin 2FA, Doctors, Doctor Sales Report & Insights)
+    for admin_only in ["/adminmainpage.php", "/employee-view.php", "/purchase-orders.php", "/salesreport.php", "/gstreport.php", "/settings.php", "/audit-log.php", "/security-2fa.php", "/pos1.php", "/inventory-add.php", "/doctor-view.php", "/doctor-add.php", "/doctor-update.php?id=1", "/doctor-report.php", "/insights.php"]:
         ra = ph.get(base_url + admin_only, allow_redirects=False)
         assert ra.status_code in (302, 303), f"Pharmacist accessed admin-only {admin_only}!"
 
@@ -1209,6 +1213,68 @@ def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> No
         "send_test_email": "1",
     })
     assert "valid recipient email" in r_bad_test_mail.text
+
+    # ------------------------------------------------------------------
+    # 10. Insights & Analytics (Pure-SVG Charts, ABC, Dead Stock, Forecasting,
+    #     Monthly P&L, Date Presets on All Reports & Pharmacist Performance View)
+    # ------------------------------------------------------------------
+    print("[10/10] Testing Insights analytics math, forecasting, date presets & Pharmacist My Performance...")
+
+    # Admin Insights page loads with all pure-SVG chart containers, inventory analytics & P&L
+    r_ins = admin.get(base_url + f"/insights.php?start={today_iso}&end={today_iso}")
+    assert r_ins.status_code == 200
+    for expected_id in [
+        "assets/js/charts.js", "chart-sales-trend", "chart-top-selling", "chart-top-profit",
+        "chart-category-donut", "chart-payment-donut", "chart-customer-donut", "chart-hour-heatmap",
+        "ABC Inventory Revenue Analysis", "Demand Forecasting", "Monthly Profit &amp; Loss Summary",
+        "Dead / Slow-Moving Stock", 'data-date-preset="today"', 'data-date-preset="7d"',
+        'data-date-preset="30d"', 'data-date-preset="fy"',
+    ]:
+        assert expected_id in r_ins.text, f"Missing '{expected_id}' on insights.php!"
+
+    # Monthly P&L CSV export
+    r_pnl_csv = admin.get(base_url + f"/insights.php?export=pnl_csv&start={today_iso}&end={today_iso}")
+    assert r_pnl_csv.status_code == 200 and "text/csv" in r_pnl_csv.headers.get("Content-Type", "")
+    assert "Gross Profit" in r_pnl_csv.text and "COGS (Batch Cost)" in r_pnl_csv.text
+
+    # Verify analytics SQL math directly against DB via PHP CLI
+    analytics_cli = (
+        "require 'config.php'; require 'includes/analytics_helpers.php'; "
+        "$fy1 = get_date_range_presets('2026-02-15')[3]['start']; "
+        "$fy2 = get_date_range_presets('2026-06-15')[3]['start']; "
+        "if ($fy1 !== '2025-04-01' || $fy2 !== '2026-04-01') exit(21); "
+        "$start = date('Y-m-d', strtotime('-30 days')); $end = date('Y-m-d'); "
+        "$pnl = analytics_compute_monthly_pnl($conn, $start, $end); "
+        "$dbRev = (float)$conn->query(\"SELECT COALESCE(SUM(total_amt),0) AS r FROM sales WHERE status='Finalized' AND s_date >= '$start' AND s_date <= '$end'\")->fetch_assoc()['r']; "
+        "if (abs($pnl['totals']['gross_revenue'] - $dbRev) > 0.02) exit(22); "
+        "$abc = analytics_compute_abc_analysis($conn, $start, $end); "
+        "$medTotal = (int)$conn->query('SELECT COUNT(*) AS c FROM meds')->fetch_assoc()['c']; "
+        "if (($abc['summary']['A']['skus'] + $abc['summary']['B']['skus'] + $abc['summary']['C']['skus']) !== $medTotal) exit(23); "
+        "$fc = analytics_compute_demand_forecasts($conn, 14); "
+        "if (!isset($fc[101]) || $fc[101]['forecast_14d'] < 1) exit(24); "
+        "$ds = analytics_compute_dead_stock($conn, 60); "
+        "if (!is_array($ds['items']) || $ds['total_value_locked'] < 0) exit(25); "
+        "echo 'ANALYTICS_MATH_OK';"
+    )
+    res_ana = subprocess.run([php_exe, "-r", analytics_cli], cwd=str(ROOT), capture_output=True, text=True)
+    assert res_ana.returncode == 0 and "ANALYTICS_MATH_OK" in res_ana.stdout, f"Analytics math check failed: {res_ana.stdout} {res_ana.stderr}"
+
+    # Reorder suggestions displays integrated "Forecast need for next 14 days" column
+    r_reord = admin.get(base_url + "/reorder-suggestions.php")
+    assert r_reord.status_code == 200 and "Forecast need for next 14 days" in r_reord.text
+
+    # Date-range presets (Today, 7d, 30d, This FY) present on all report pages
+    for rep_path in ["/salesreport.php", "/gstreport.php", "/doctor-report.php", "/h1-register.php", "/audit-log.php", "/insights.php"]:
+        r_rep = admin.get(base_url + rep_path)
+        assert r_rep.status_code == 200 and 'data-date-preset="fy"' in r_rep.text, f"Missing date presets on {rep_path}"
+
+    # Pharmacist gets limited "My Performance" view (no P&L/COGS/ABC leak) & Admin is redirected from pharmacist-only page
+    r_ph_perf = ph.get(base_url + "/pharm-performance.php")
+    assert r_ph_perf.status_code == 200 and "My Performance" in r_ph_perf.text and "pharm-chart-trend" in r_ph_perf.text
+    assert 'data-date-preset="fy"' in r_ph_perf.text
+    assert "COGS" not in r_ph_perf.text and "ABC Inventory" not in r_ph_perf.text
+    r_adm_phperf = admin.get(base_url + "/pharm-performance.php", allow_redirects=False)
+    assert r_adm_phperf.status_code in (302, 303), "Admin should redirect from pharmacist-only pharm-performance.php"
 
     print("ALL SECURITY & INTEGRATION TESTS PASSED!")
 

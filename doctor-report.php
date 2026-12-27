@@ -3,6 +3,7 @@ require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
 require_once __DIR__ . '/includes/pharmacy_helpers.php';
+require_once __DIR__ . '/includes/analytics_helpers.php';
 
 require_admin();
 ensure_pharmacy_upgrade_schema($conn);
@@ -225,6 +226,9 @@ render_page_start(
     </div>
     <div class="form-field">
       <button type="submit" class="btn btn-primary"><?= icon('search', 16) ?><span>Generate Report</span></button>
+    </div>
+    <div class="form-field span-full">
+      <?= render_date_range_presets('doctor-report.php', $doctorFilter > 0 ? ['doctor_id' => $doctorFilter] : [], $start, $end) ?>
     </div>
   </form>
 </section>
