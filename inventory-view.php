@@ -10,7 +10,7 @@ get_pharmacy_settings($conn);
 
 $rows = [];
 $res = $conn->query(
-    'SELECT med_id, med_name, med_qty, min_stock, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, composition, drug_schedule, requires_rx
+    'SELECT med_id, med_name, med_qty, min_stock, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, composition, storage_category, drug_schedule, requires_rx
      FROM meds ORDER BY med_id ASC'
 );
 if ($res) {
@@ -81,8 +81,9 @@ render_page_start('Medicine Inventory', 'admin', (string)$_SESSION['user'], 'Man
             <tr data-status="<?= $rowStatus ?>">
               <td class="num" data-value="<?= (int)$row['med_id'] ?>">#<?= (int)$row['med_id'] ?></td>
               <td>
-                <strong><?= e($row['med_name']) ?></strong>
+                <a href="med-view.php?id=<?= (int)$row['med_id'] ?>"><strong><?= e($row['med_name']) ?></strong></a>
                 <?= drug_schedule_badge_html((string)($row['drug_schedule'] ?? 'OTC'), (int)$row['requires_rx'] === 1) ?>
+                <?= storage_category_badge_html((string)($row['storage_category'] ?? 'Room Temp')) ?>
                 <?php if (!empty($row['barcode'])): ?>
                   <div class="field-hint"><code><?= e($row['barcode']) ?></code></div>
                 <?php endif; ?>
@@ -102,6 +103,13 @@ render_page_start('Medicine Inventory', 'admin', (string)$_SESSION['user'], 'Man
               <td><?= e($row['location_rack']) ?></td>
               <td>
                 <div class="table-actions">
+                  <button type="button"
+                          class="btn btn-sm btn-secondary"
+                          data-substitutes-btn
+                          data-med-id="<?= (int)$row['med_id'] ?>"
+                          data-pos-base="pos1.php">
+                    <?= icon('repeat', 14) ?><span>Substitutes</span>
+                  </button>
                   <a class="btn btn-sm btn-success-soft" href="inventory-update.php?id=<?= (int)$row['med_id'] ?>" aria-label="Edit <?= e($row['med_name']) ?>">
                     <?= icon('edit', 14) ?><span>Edit</span>
                   </a>

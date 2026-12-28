@@ -73,6 +73,47 @@
     </div>
   </dialog>
 
+  <!-- Global Quick-Search Command Palette (Ctrl+K) -->
+  <dialog id="cmd-palette-dialog" class="modal-dialog cmd-palette-dialog" aria-labelledby="cmd-palette-title" closedby="any">
+    <div class="cmd-palette-card">
+      <div class="cmd-palette-input-row">
+        <span class="cmd-palette-icon"><?= icon('search', 18) ?></span>
+        <input type="search"
+               id="cmd-palette-input"
+               placeholder="Search medicines, customers, invoices, suppliers..."
+               aria-label="Global quick search"
+               autocomplete="off">
+        <button type="button" class="btn btn-ghost btn-sm" id="cmd-palette-close" aria-label="Close search">Esc</button>
+      </div>
+      <div id="cmd-palette-title" class="visually-hidden">Global Quick Search</div>
+      <div class="cmd-palette-results" id="cmd-palette-results" role="listbox" aria-label="Search results">
+        <div class="cmd-palette-empty">Type to search medicines, customers, invoices, or suppliers...</div>
+      </div>
+      <div class="cmd-palette-footer">
+        <span><kbd>&uarr;</kbd> <kbd>&darr;</kbd> Navigate</span>
+        <span><kbd>Enter</kbd> Open</span>
+        <span><kbd>Esc</kbd> Close</span>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Reusable Generic Substitutes Modal (Inventory Lookup & POS) -->
+  <dialog id="substitutes-dialog" class="modal-dialog" style="max-inline-size: min(680px, calc(100dvw - 2rem));" aria-labelledby="substitutes-dialog-title" closedby="any">
+    <div class="modal-card">
+      <div class="modal-header">
+        <span class="modal-icon-info"><?= icon('repeat', 20) ?></span>
+        <div>
+          <h2 id="substitutes-dialog-title" class="modal-title">In-Stock Generic Substitutes</h2>
+          <p id="substitutes-dialog-sub" class="modal-desc">Same normalized salt &amp; strength, sorted cheapest first.</p>
+        </div>
+      </div>
+      <div id="substitutes-dialog-body" style="margin-block-start: 1rem;"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" data-subs-close autofocus>Close</button>
+      </div>
+    </div>
+  </dialog>
+
   <div id="table-live-status" class="visually-hidden" role="status" aria-live="polite"></div>
 
   <script src="assets/js/app.js" defer></script>

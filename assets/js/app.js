@@ -28,6 +28,8 @@ document.addEventListener('DOMContentLoaded', () => {
   initBarcodeTools();
   initSessionTimeoutMonitor();
   initNotificationCenter();
+  initCommandPalette();
+  initSubstitutesModal();
 });
 
 function initThemeToggle() {
@@ -813,4 +815,293 @@ function initNotificationCenter() {
 
   fetchNotifications();
   startPolling();
+}
+
+function initCommandPalette() {
+  const dialog = document.getElementById('cmd-palette-dialog');
+  const input = document.getElementById('cmd-palette-input');
+  const resultsEl = document.getElementById('cmd-palette-results');
+  const trigger = document.getElementById('cmd-palette-trigger');
+  const closeBtn = document.getElementById('cmd-palette-close');
+  if (!dialog || !input || !resultsEl) return;
+
+  let debounceTimer = null;
+  let activeIndex = -1;
+  let flatLinks = [];
+
+  const isSafeHref = (href) => {
+    if (!href || typeof href !== 'string') return false;
+    const t = href.trim();
+    return t !== '' && !/^[a-z][a-z0-9+.-]*:/i.test(t) && !t.startsWith('//');
+  };
+
+  const openPalette = () => {
+    if (!dialog.open) {
+      dialog.showModal();
+    }
+    input.focus();
+    input.select();
+  };
+
+  const closePalette = () => {
+    if (dialog.open) {
+      dialog.close();
+    }
+  };
+
+  const setActive = (idx) => {
+    flatLinks.forEach((el, i) => {
+      const selected = i === idx;
+      el.classList.toggle('is-selected', selected);
+      el.setAttribute('aria-selected', selected ? 'true' : 'false');
+      if (selected) {
+        el.scrollIntoView({ block: 'nearest' });
+      }
+    });
+    activeIndex = idx;
+  };
+
+  const renderMessage = (msg) => {
+    resultsEl.textContent = '';
+    flatLinks = [];
+    activeIndex = -1;
+    const div = document.createElement('div');
+    div.className = 'cmd-palette-empty';
+    div.textContent = msg;
+    resultsEl.appendChild(div);
+  };
+
+  const renderGroups = (groups) => {
+    resultsEl.textContent = '';
+    flatLinks = [];
+    activeIndex = -1;
+    if (!Array.isArray(groups) || groups.length === 0) {
+      renderMessage('No matching medicines, customers, invoices, or suppliers found.');
+      return;
+    }
+
+    groups.forEach((grp) => {
+      if (!Array.isArray(grp.items) || grp.items.length === 0) return;
+      const head = document.createElement('div');
+      head.className = 'cmd-group-heading';
+      head.textContent = grp.label || '';
+      resultsEl.appendChild(head);
+
+      grp.items.forEach((item) => {
+        if (!isSafeHref(item.href)) return;
+        const a = document.createElement('a');
+        a.className = 'cmd-result-item';
+        a.href = item.href;
+        a.setAttribute('role', 'option');
+        a.setAttribute('aria-selected', 'false');
+
+        const main = document.createElement('div');
+        main.className = 'cmd-result-main';
+        const title = document.createElement('strong');
+        title.textContent = item.title || '';
+        const sub = document.createElement('span');
+        sub.className = 'cmd-result-sub';
+        sub.textContent = item.subtitle || '';
+        main.appendChild(title);
+        main.appendChild(sub);
+        a.appendChild(main);
+
+        if (item.badge) {
+          const b = document.createElement('span');
+          b.className = 'badge badge-neutral';
+          b.textContent = item.badge;
+          a.appendChild(b);
+        }
+
+        const idx = flatLinks.length;
+        a.addEventListener('mouseenter', () => setActive(idx));
+        resultsEl.appendChild(a);
+        flatLinks.push(a);
+      });
+    });
+
+    if (flatLinks.length > 0) {
+      setActive(0);
+    } else {
+      renderMessage('No matching results found.');
+    }
+  };
+
+  const runSearch = async (term) => {
+    const q = term.trim();
+    if (!q) {
+      renderMessage('Type to search medicines, customers, invoices, or suppliers...');
+      return;
+    }
+    renderMessage('Searching...');
+    try {
+      const res = await fetch('search-api.php?q=' + encodeURIComponent(q), {
+        credentials: 'same-origin',
+        headers: { 'Accept': 'application/json' },
+      });
+      if (!res.ok) {
+        renderMessage('Unable to search right now.');
+        return;
+      }
+      const data = await res.json();
+      if (data && data.ok) {
+        renderGroups(data.groups);
+      } else {
+        renderMessage('No results returned.');
+      }
+    } catch (e) {
+      renderMessage('Search request failed.');
+    }
+  };
+
+  if (trigger) {
+    trigger.addEventListener('click', openPalette);
+  }
+  if (closeBtn) {
+    closeBtn.addEventListener('click', closePalette);
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (dialog.open) {
+        closePalette();
+      } else {
+        openPalette();
+      }
+    }
+  });
+
+  input.addEventListener('input', () => {
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => runSearch(input.value), 180);
+  });
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (flatLinks.length > 0) {
+        setActive((activeIndex + 1) % flatLinks.length);
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (flatLinks.length > 0) {
+        setActive((activeIndex - 1 + flatLinks.length) % flatLinks.length);
+      }
+    } else if (e.key === 'Enter') {
+      if (activeIndex >= 0 && flatLinks[activeIndex]) {
+        e.preventDefault();
+        window.location.href = flatLinks[activeIndex].getAttribute('href');
+      }
+    }
+  });
+
+  dialog.addEventListener('click', (e) => {
+    if (e.target === dialog) closePalette();
+  });
+}
+
+function initSubstitutesModal() {
+  const dialog = document.getElementById('substitutes-dialog');
+  const titleEl = document.getElementById('substitutes-dialog-title');
+  const subEl = document.getElementById('substitutes-dialog-sub');
+  const bodyEl = document.getElementById('substitutes-dialog-body');
+  if (!dialog || !bodyEl) return;
+
+  const closeBtn = dialog.querySelector('[data-subs-close]');
+  if (closeBtn) {
+    closeBtn.addEventListener('click', () => dialog.close());
+  }
+  dialog.addEventListener('click', (e) => {
+    if (e.target === dialog) dialog.close();
+  });
+
+  document.querySelectorAll('[data-substitutes-btn]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const medId = btn.dataset.medId || '';
+      const posBase = btn.dataset.posBase || 'pos1.php';
+      if (!medId) return;
+
+      if (titleEl) titleEl.textContent = 'Loading Substitutes...';
+      if (subEl) subEl.textContent = 'Checking normalized salt & strength equivalents...';
+      bodyEl.textContent = 'Loading...';
+      if (!dialog.open) dialog.showModal();
+
+      try {
+        const res = await fetch('substitutes-api.php?med_id=' + encodeURIComponent(medId), {
+          credentials: 'same-origin',
+          headers: { 'Accept': 'application/json' },
+        });
+        const data = await res.json();
+        if (!res.ok || !data || !data.ok) {
+          bodyEl.textContent = (data && data.error) ? data.error : 'Could not load substitutes.';
+          return;
+        }
+
+        const sym = data.currency || '₹';
+        const saltText = (data.salts || []).map((s) => `${s.salt_name} ${s.strength || ''}`.trim()).join(' + ');
+        if (titleEl) titleEl.textContent = `Substitutes for ${data.medicine.med_name}`;
+        if (subEl) {
+          subEl.textContent = (saltText ? `Composition: ${saltText} • ` : '')
+            + `Current Price: ${sym}${Number(data.medicine.med_price).toFixed(2)}`;
+        }
+
+        bodyEl.textContent = '';
+        const subs = data.substitutes || [];
+        if (subs.length === 0) {
+          const empty = document.createElement('p');
+          empty.className = 'empty-state';
+          empty.textContent = 'No in-stock substitutes found with identical salt and strength.';
+          bodyEl.appendChild(empty);
+          return;
+        }
+
+        const list = document.createElement('div');
+        list.className = 'alerts-widget-list';
+        subs.forEach((s) => {
+          const row = document.createElement('div');
+          row.className = 'alerts-widget-item';
+
+          const info = document.createElement('div');
+          info.style.flex = '1';
+          const nameLink = document.createElement('a');
+          nameLink.href = 'med-view.php?id=' + encodeURIComponent(String(s.med_id));
+          const strong = document.createElement('strong');
+          strong.textContent = s.med_name;
+          nameLink.appendChild(strong);
+          info.appendChild(nameLink);
+
+          const meta = document.createElement('div');
+          meta.className = 'field-hint';
+          const parts = [
+            `${sym}${Number(s.med_price).toFixed(2)}`,
+            `${s.med_qty} in stock`,
+          ];
+          if (s.savings_amount > 0) {
+            parts.push(`Customer saves ${sym}${Number(s.savings_amount).toFixed(2)} (${s.savings_pct}%)`);
+          }
+          if (data.is_admin && s.margin_pct !== null && s.margin_pct !== undefined) {
+            parts.push(`Margin ${s.margin_pct}%`);
+          }
+          if (s.storage_category === 'Cold Chain') {
+            parts.push('Cold Chain');
+          }
+          meta.textContent = parts.join(' • ');
+          info.appendChild(meta);
+          row.appendChild(info);
+
+          const addLink = document.createElement('a');
+          addLink.className = 'btn btn-sm btn-primary';
+          addLink.href = `${posBase}?premed=${encodeURIComponent(String(s.med_id))}`;
+          addLink.textContent = 'Add in POS';
+          row.appendChild(addLink);
+
+          list.appendChild(row);
+        });
+        bodyEl.appendChild(list);
+      } catch (err) {
+        bodyEl.textContent = 'Could not load substitutes.';
+      }
+    });
+  });
 }

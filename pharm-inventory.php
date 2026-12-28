@@ -35,6 +35,14 @@ if ($searchTerm !== '') {
     }
 }
 
+$storageMap = [];
+if ($stRes = $conn->query('SELECT med_id, storage_category FROM meds')) {
+    while ($sr = $stRes->fetch_assoc()) {
+        $storageMap[(int)$sr['med_id']] = (string)($sr['storage_category'] ?? 'Room Temp');
+    }
+    $stRes->free();
+}
+
 $headerBtn = '<a href="pharm-pos1.php" class="btn btn-primary btn-sm">' . icon('cart', 16) . '<span>Go to POS</span></a>';
 render_page_start('Inventory Lookup', 'pharmacist', $ename, 'Search medicines by name, category, ID, or rack location', $headerBtn);
 ?>
@@ -80,23 +88,26 @@ render_page_start('Inventory Lookup', 'pharmacist', $ename, 'Search medicines by
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="pharm-inv-table" command="--sort" aria-description="Sortable"><span>HSN / GST</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="number"><button type="button" class="sort-btn" commandfor="pharm-inv-table" command="--sort" aria-description="Sortable"><span>Price / MRP</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
           <th scope="col" data-type="text"><button type="button" class="sort-btn" commandfor="pharm-inv-table" command="--sort" aria-description="Sortable"><span>Rack Location</span><span class="sort-indicator"><?= icon('sort', 14) ?></span></button></th>
+          <th scope="col">Actions</th>
         </tr>
       </thead>
       <tbody>
         <?php if (empty($rows)): ?>
-          <tr data-empty-row><td colspan="7" class="empty-state">No medicines matched your search.</td></tr>
+          <tr data-empty-row><td colspan="8" class="empty-state">No medicines matched your search.</td></tr>
         <?php else: ?>
           <?php foreach ($rows as $row):
             $qty = (int)$row['medqty'];
             $badgeClass = $qty <= 0 ? 'badge-danger' : ($qty < 50 ? 'badge-warning' : 'badge-success');
             $rowStatus = $qty <= 0 ? 'out' : ($qty < 50 ? 'low' : 'healthy');
             $gstVal = (float)($row['medgst'] ?? 12);
+            $storCat = $storageMap[(int)$row['medid']] ?? 'Room Temp';
           ?>
             <tr data-status="<?= $rowStatus ?>">
               <td class="num" data-value="<?= (int)$row['medid'] ?>">#<?= (int)$row['medid'] ?></td>
               <td>
-                <strong><?= e($row['medname']) ?></strong>
+                <a href="med-view.php?id=<?= (int)$row['medid'] ?>"><strong><?= e($row['medname']) ?></strong></a>
                 <?= drug_schedule_badge_html((string)($row['drugschedule'] ?? 'OTC'), (int)($row['requiresrx'] ?? 0) === 1) ?>
+                <?= storage_category_badge_html($storCat) ?>
               </td>
               <td class="num" data-value="<?= $qty ?>"><span class="badge <?= $badgeClass ?>"><?= $qty ?> units</span></td>
               <td><span class="badge badge-neutral"><?= e($row['medcategory']) ?></span></td>
@@ -106,6 +117,15 @@ render_page_start('Inventory Lookup', 'pharmacist', $ename, 'Search medicines by
               </td>
               <td class="num" data-value="<?= (float)$row['medprice'] ?>"><?= e(format_currency($row['medprice'])) ?></td>
               <td><strong><?= e($row['medlocation']) ?></strong></td>
+              <td>
+                <button type="button"
+                        class="btn btn-sm btn-secondary"
+                        data-substitutes-btn
+                        data-med-id="<?= (int)$row['medid'] ?>"
+                        data-pos-base="pharm-pos1.php">
+                  <?= icon('repeat', 14) ?><span>Substitutes</span>
+                </button>
+              </td>
             </tr>
           <?php endforeach; ?>
         <?php endif; ?>

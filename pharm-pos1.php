@@ -273,7 +273,7 @@ if ($rRes = $conn->query("SELECT rx_id, c_id, doctor_name, rx_date FROM prescrip
 }
 
 $meds = [];
-if ($mRes = $conn->query("SELECT med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, composition, contraindications, COALESCE(drug_schedule, 'OTC') AS drug_schedule, requires_rx FROM meds ORDER BY med_name ASC")) {
+if ($mRes = $conn->query("SELECT m.med_id, m.med_name, m.med_qty, m.category, m.med_price, m.mrp, m.hsn_code, m.gst_percent, m.location_rack, m.barcode, m.composition, m.contraindications, COALESCE(m.storage_category, 'Room Temp') AS storage_category, COALESCE(m.drug_schedule, 'OTC') AS drug_schedule, m.requires_rx, (SELECT COUNT(*) FROM med_batches b WHERE b.med_id = m.med_id) AS total_batches FROM meds m ORDER BY m.med_name ASC")) {
     while ($m = $mRes->fetch_assoc()) {
         $meds[] = $m;
     }
@@ -281,8 +281,15 @@ if ($mRes = $conn->query("SELECT med_id, med_name, med_qty, category, med_price,
 $fefoMap = fefo_next_batches_map($conn);
 
 $selectedMed = null;
+$preMedId = (int)($_GET['premed'] ?? 0);
 if (isset($_POST['search']) && !empty($_POST['med'])) {
     $medSearchId = (int)$_POST['med'];
+} elseif ($preMedId > 0) {
+    $medSearchId = $preMedId;
+} else {
+    $medSearchId = 0;
+}
+if ($medSearchId > 0) {
     foreach ($meds as $m) {
         if ((int)$m['med_id'] === $medSearchId) {
             $selectedMed = $m;
@@ -444,7 +451,8 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Barcode scanning, FEFO
             <?php foreach ($meds as $m):
               $avail = (int)$m['med_qty'];
               $fefo = $fefoMap[(int)$m['med_id']] ?? null;
-              $batchLabel = $fefo ? ($fefo['batch_no'] . ' (Exp ' . $fefo['exp_date'] . ')') : 'General Stock';
+              $isExpiredOnly = ($avail > 0 && (int)($m['total_batches'] ?? 0) > 0 && !$fefo);
+              $batchLabel = $fefo ? ($fefo['batch_no'] . ' (Exp ' . $fefo['exp_date'] . ')') : ($isExpiredOnly ? 'All batches expired' : 'General Stock');
             ?>
               <option value="<?= (int)$m['med_id'] ?>"
                       data-id="<?= (int)$m['med_id'] ?>"
@@ -452,6 +460,8 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Barcode scanning, FEFO
                       data-cat="<?= e($m['category']) ?>"
                       data-loc="<?= e($m['location_rack']) ?>"
                       data-qty="<?= $avail ?>"
+                      data-expired="<?= $isExpiredOnly ? '1' : '0' ?>"
+                      data-storage="<?= e($m['storage_category'] ?? 'Room Temp') ?>"
                       data-price="<?= e($m['med_price']) ?>"
                       data-mrp="<?= e((float)($m['mrp'] ?? 0) > 0 ? $m['mrp'] : $m['med_price']) ?>"
                       data-hsn="<?= e($m['hsn_code'] ?? '') ?>"
@@ -462,9 +472,8 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Barcode scanning, FEFO
                       data-contra="<?= e($m['contraindications'] ?? '') ?>"
                       data-schedule="<?= e($m['drug_schedule'] ?? 'OTC') ?>"
                       data-rx="<?= (int)$m['requires_rx'] ?>"
-                      <?= $avail <= 0 ? 'disabled' : '' ?>
                       <?= ($selectedMed && (int)$selectedMed['med_id'] === (int)$m['med_id']) ? ' selected' : '' ?>>
-                <?= e($m['med_name']) ?><?= ($m['drug_schedule'] ?? 'OTC') !== 'OTC' ? (' [' . e($m['drug_schedule']) . ']') : '' ?> &mdash; <?= $avail <= 0 ? 'Out of stock' : ($avail . ' avail • ' . format_currency($m['med_price']) . ' (GST ' . rtrim(rtrim(number_format((float)($m['gst_percent'] ?? 12), 2), '0'), '.') . '%)') ?>
+                <?= e($m['med_name']) ?><?= ($m['drug_schedule'] ?? 'OTC') !== 'OTC' ? (' [' . e($m['drug_schedule']) . ']') : '' ?><?= ($m['storage_category'] ?? '') === 'Cold Chain' ? ' [Cold Chain]' : '' ?> &mdash; <?= $avail <= 0 ? 'Out of stock (view substitutes)' : ($isExpiredOnly ? 'Expired stock (view substitutes)' : ($avail . ' avail • ' . format_currency($m['med_price']) . ' (GST ' . rtrim(rtrim(number_format((float)($m['gst_percent'] ?? 12), 2), '0'), '.') . '%)')) ?>
               </option>
             <?php endforeach; ?>
           </select>
@@ -490,6 +499,22 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Barcode scanning, FEFO
             </div>
           </div>
           <div id="preview-clinical" class="field-hint" style="margin-block-start: 0.6rem;"></div>
+          <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;margin-block-start:0.65rem;">
+            <button type="button" class="btn btn-sm btn-secondary" id="pos-substitutes-btn">
+              <?= icon('repeat', 14) ?><span>Substitutes</span>
+            </button>
+            <a href="#" class="btn btn-sm btn-ghost" id="pos-med-detail-link" target="_blank" rel="noopener">
+              <?= icon('eye', 14) ?><span>Clinical Info</span>
+            </a>
+          </div>
+        </div>
+
+        <div class="pos-substitutes-panel" id="pos-substitutes-panel" hidden aria-live="polite">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;margin-block-end:0.5rem;">
+            <strong id="pos-subs-heading">In-Stock Substitutes (Cheapest First)</strong>
+            <button type="button" class="btn btn-ghost btn-sm" id="pos-subs-close">Hide</button>
+          </div>
+          <div id="pos-subs-list"></div>
         </div>
 
         <div class="pos-qty-row">
@@ -827,6 +852,7 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Barcode scanning, FEFO
       const clinEl = document.getElementById('preview-clinical');
       if (clinEl) {
         const parts = [];
+        if (opt.dataset.storage === 'Cold Chain') parts.push('Cold Chain (2–8°C)');
         if (opt.dataset.schedule && opt.dataset.schedule !== 'OTC') parts.push('Schedule: ' + opt.dataset.schedule);
         if (opt.dataset.hsn) parts.push('HSN: ' + opt.dataset.hsn);
         if (opt.dataset.rx === '1') parts.push('Rx Required');
@@ -835,12 +861,118 @@ render_page_start('Point of Sale', 'pharmacist', $ename, 'Barcode scanning, FEFO
         clinEl.textContent = parts.join(' | ');
       }
 
+      const detailLink = document.getElementById('pos-med-detail-link');
+      if (detailLink) detailLink.href = 'med-view.php?id=' + encodeURIComponent(opt.dataset.id || '');
+
+      const availNum = parseInt(opt.dataset.qty || '0', 10) || 0;
+      const isExpOnly = opt.dataset.expired === '1';
       if (qtyInput) {
-        qtyInput.max = opt.dataset.qty || '';
+        qtyInput.max = availNum > 0 ? String(availNum) : '';
         if (!qtyInput.value || parseInt(qtyInput.value, 10) < 1) qtyInput.value = '1';
       }
       updateLineTotal();
+
+      // Auto-suggest substitutes when selected medicine is out of stock or expired
+      if (availNum <= 0 || isExpOnly) {
+        loadPosSubstitutes(opt.dataset.id, availNum <= 0 ? 'Out of stock — suggested in-stock substitutes:' : 'Expired batches — suggested in-stock substitutes:');
+      } else {
+        const subPanel = document.getElementById('pos-substitutes-panel');
+        if (subPanel) subPanel.hidden = true;
+      }
     };
+
+    const loadPosSubstitutes = async (medId, headingOverride) => {
+      const panel = document.getElementById('pos-substitutes-panel');
+      const heading = document.getElementById('pos-subs-heading');
+      const list = document.getElementById('pos-subs-list');
+      const form = document.getElementById('pharm-pos-med-form');
+      if (!panel || !list || !medId) return;
+
+      panel.hidden = false;
+      if (heading) heading.textContent = headingOverride || 'In-Stock Substitutes (Cheapest First)';
+      list.textContent = 'Checking alternatives...';
+
+      try {
+        const res = await fetch('substitutes-api.php?med_id=' + encodeURIComponent(medId), {
+          credentials: 'same-origin',
+          headers: { 'Accept': 'application/json' },
+        });
+        const data = await res.json();
+        list.textContent = '';
+        if (!res.ok || !data || !data.ok) {
+          list.textContent = 'Unable to load substitutes.';
+          return;
+        }
+        const subs = data.substitutes || [];
+        if (subs.length === 0) {
+          const p = document.createElement('p');
+          p.className = 'field-hint';
+          p.textContent = 'No in-stock substitutes with the exact same salt & strength.';
+          list.appendChild(p);
+          return;
+        }
+
+        const wrap = document.createElement('div');
+        wrap.className = 'alerts-widget-list';
+        const activeSid = parseInt(form?.querySelector('input[name="sid"]')?.value || '0', 10) || 0;
+
+        subs.forEach((s) => {
+          const item = document.createElement('div');
+          item.className = 'alerts-widget-item';
+
+          const info = document.createElement('div');
+          info.style.flex = '1';
+          const title = document.createElement('strong');
+          title.textContent = s.med_name;
+          info.appendChild(title);
+
+          const meta = document.createElement('div');
+          meta.className = 'field-hint';
+          const bits = [`${sym}${Number(s.med_price).toFixed(2)}`, `${s.med_qty} avail`];
+          if (s.savings_amount > 0) bits.push(`Save ${sym}${Number(s.savings_amount).toFixed(2)} (${s.savings_pct}%)`);
+          meta.textContent = bits.join(' • ');
+          info.appendChild(meta);
+          item.appendChild(info);
+
+          const addBtn = document.createElement('button');
+          addBtn.type = 'button';
+          addBtn.className = 'btn btn-sm btn-primary';
+          addBtn.textContent = activeSid > 0 ? 'Add to Cart' : 'Select';
+          addBtn.addEventListener('click', () => {
+            sel.value = String(s.med_id);
+            fill();
+            if (activeSid > 0 && form) {
+              const hiddenAdd = document.createElement('input');
+              hiddenAdd.type = 'hidden';
+              hiddenAdd.name = 'add';
+              hiddenAdd.value = '1';
+              form.appendChild(hiddenAdd);
+              form.submit();
+            }
+          });
+          item.appendChild(addBtn);
+          wrap.appendChild(item);
+        });
+        list.appendChild(wrap);
+      } catch (e) {
+        list.textContent = 'Could not load substitutes.';
+      }
+    };
+
+    const subsBtn = document.getElementById('pos-substitutes-btn');
+    if (subsBtn) {
+      subsBtn.addEventListener('click', () => {
+        const opt = sel.options[sel.selectedIndex];
+        if (opt && opt.value) loadPosSubstitutes(opt.value);
+      });
+    }
+    const subsClose = document.getElementById('pos-subs-close');
+    if (subsClose) {
+      subsClose.addEventListener('click', () => {
+        const panel = document.getElementById('pos-substitutes-panel');
+        if (panel) panel.hidden = true;
+      });
+    }
 
     const matchBarcode = (rawCode) => {
       const code = String(rawCode || '').trim().toLowerCase();

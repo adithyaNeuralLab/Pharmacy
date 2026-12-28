@@ -35,11 +35,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
         $reorderQty = max(1, (int)($_POST['reorder_qty'] ?? 100));
         $composition = trim($_POST['composition'] ?? '');
         $contraindications = trim($_POST['contraindications'] ?? '');
+        $dosageForm = mb_substr(trim($_POST['dosage_form'] ?? ''), 0, 60);
+        $packSize = mb_substr(trim($_POST['pack_size'] ?? ''), 0, 60);
+        $manufacturer = mb_substr(trim($_POST['manufacturer'] ?? ''), 0, 120);
+        $uses = trim($_POST['uses'] ?? '');
+        $sideEffects = trim($_POST['side_effects'] ?? '');
+        $storageConditions = mb_substr(trim($_POST['storage_conditions'] ?? 'Store below 25°C in a dry place'), 0, 200);
+        $storageCategory = normalize_storage_category($_POST['storage_category'] ?? 'Room Temp');
+        $pregNotes = trim($_POST['pregnancy_lactation_notes'] ?? '');
         $drugSchedule = normalize_drug_schedule($_POST['drug_schedule'] ?? 'OTC');
         $reqRx = (is_rx_required_schedule($drugSchedule) || isset($_POST['requires_rx'])) ? 1 : 0;
 
         $barcodeParam = $barcode !== '' ? $barcode : null;
         $contraParam = $contraindications !== '' ? $contraindications : null;
+        $usesParam = $uses !== '' ? $uses : null;
+        $sideEffectsParam = $sideEffects !== '' ? $sideEffects : null;
+        $pregParam = $pregNotes !== '' ? $pregNotes : null;
 
         if ($name === '' || $qty < 0 || $cat === '' || $price < 0 || $mrp < 0 || $loc === '') {
             $error = 'All required fields must be valid and numeric values cannot be negative.';
@@ -61,11 +72,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
             $stmt = $conn->prepare(
                 'UPDATE meds
                  SET med_name = ?, med_qty = ?, category = ?, med_price = ?, mrp = ?, hsn_code = ?, gst_percent = ?, location_rack = ?,
-                     barcode = ?, min_stock = ?, reorder_qty = ?, composition = ?, contraindications = ?, drug_schedule = ?, requires_rx = ?
+                     barcode = ?, min_stock = ?, reorder_qty = ?, composition = ?, contraindications = ?,
+                     dosage_form = ?, pack_size = ?, manufacturer = ?, uses = ?, side_effects = ?,
+                     storage_conditions = ?, storage_category = ?, pregnancy_lactation_notes = ?,
+                     drug_schedule = ?, requires_rx = ?
                  WHERE med_id = ?'
             );
             $stmt->bind_param(
-                'sisddsdssiisssii',
+                'sisddsdssiisssssssssssii',
                 $name,
                 $qty,
                 $cat,
@@ -79,12 +93,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
                 $reorderQty,
                 $composition,
                 $contraParam,
+                $dosageForm,
+                $packSize,
+                $manufacturer,
+                $usesParam,
+                $sideEffectsParam,
+                $storageConditions,
+                $storageCategory,
+                $pregParam,
                 $drugSchedule,
                 $reqRx,
                 $id
             );
             if ($stmt->execute()) {
                 $stmt->close();
+                sync_med_salts($conn, $id, $composition);
                 $newMedSnap = [
                     'med_id' => $id,
                     'med_name' => $name,
@@ -134,7 +157,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update'])) {
 }
 
 $stmt = $conn->prepare(
-    'SELECT med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, min_stock, reorder_qty, composition, contraindications, drug_schedule, requires_rx
+    'SELECT med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, min_stock, reorder_qty, composition, contraindications, dosage_form, pack_size, manufacturer, uses, side_effects, storage_conditions, storage_category, pregnancy_lactation_notes, drug_schedule, requires_rx
      FROM meds WHERE med_id = ? LIMIT 1'
 );
 $stmt->bind_param('i', $id);
@@ -248,8 +271,39 @@ render_page_start('Update Medicine', 'admin', (string)$_SESSION['user'], 'Edit m
       </div>
 
       <div class="form-field">
-        <label for="composition">Active Composition</label>
+        <label for="composition">Active Salt Composition</label>
         <input type="text" id="composition" name="composition" value="<?= e($_POST['composition'] ?? $med['composition']) ?>">
+        <span class="field-hint">Auto-normalized into <code>salts</code> / <code>med_salts</code> for generic substitute matching.</span>
+      </div>
+
+      <div class="form-field">
+        <label for="storage_category">Storage Category</label>
+        <?php $curStorageCat = normalize_storage_category($_POST['storage_category'] ?? ($med['storage_category'] ?? 'Room Temp')); ?>
+        <select id="storage_category" name="storage_category">
+          <?php foreach (allowed_storage_categories() as $sc): ?>
+            <option value="<?= e($sc) ?>"<?= $curStorageCat === $sc ? ' selected' : '' ?>><?= e($sc) ?><?= $sc === 'Cold Chain' ? ' (2°C–8°C Refrigerated)' : ' (Standard Ambient)' ?></option>
+          <?php endforeach; ?>
+        </select>
+      </div>
+
+      <div class="form-field">
+        <label for="storage_conditions">Storage Conditions</label>
+        <input type="text" id="storage_conditions" name="storage_conditions" maxlength="200" value="<?= e($_POST['storage_conditions'] ?? ($med['storage_conditions'] ?? 'Store below 25°C in a dry place')) ?>">
+      </div>
+
+      <div class="form-field">
+        <label for="dosage_form">Dosage Form</label>
+        <input type="text" id="dosage_form" name="dosage_form" maxlength="60" value="<?= e($_POST['dosage_form'] ?? ($med['dosage_form'] ?? '')) ?>">
+      </div>
+
+      <div class="form-field">
+        <label for="pack_size">Pack Size</label>
+        <input type="text" id="pack_size" name="pack_size" maxlength="60" value="<?= e($_POST['pack_size'] ?? ($med['pack_size'] ?? '')) ?>">
+      </div>
+
+      <div class="form-field">
+        <label for="manufacturer">Manufacturer</label>
+        <input type="text" id="manufacturer" name="manufacturer" maxlength="120" value="<?= e($_POST['manufacturer'] ?? ($med['manufacturer'] ?? '')) ?>">
       </div>
 
       <div class="form-field">
@@ -271,6 +325,21 @@ render_page_start('Update Medicine', 'admin', (string)$_SESSION['user'], 'Edit m
           <?php endforeach; ?>
         </select>
         <span class="field-hint">H, H1, X, and NDPS automatically enforce Valid Prescription (Rx).</span>
+      </div>
+
+      <div class="form-field span-full">
+        <label for="uses">Therapeutic Uses / Indications</label>
+        <textarea id="uses" name="uses" rows="2"><?= e($_POST['uses'] ?? ($med['uses'] ?? '')) ?></textarea>
+      </div>
+
+      <div class="form-field span-full">
+        <label for="side_effects">Side Effects</label>
+        <textarea id="side_effects" name="side_effects" rows="2"><?= e($_POST['side_effects'] ?? ($med['side_effects'] ?? '')) ?></textarea>
+      </div>
+
+      <div class="form-field span-full">
+        <label for="pregnancy_lactation_notes">Pregnancy &amp; Lactation Notes</label>
+        <textarea id="pregnancy_lactation_notes" name="pregnancy_lactation_notes" rows="2"><?= e($_POST['pregnancy_lactation_notes'] ?? ($med['pregnancy_lactation_notes'] ?? '')) ?></textarea>
       </div>
 
       <div class="form-field span-full">

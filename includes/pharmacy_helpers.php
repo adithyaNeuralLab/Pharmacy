@@ -592,7 +592,98 @@ function ensure_notifications_schema(mysqli $conn): void
 }
 
 /**
- * Run all idempotent v2.1 / v2.2 / v2.3 / v2.4 / v2.5 schema checks in one call.
+ * Ensure `salts`, `med_salts`, clinical medicine info columns, storage categories,
+ * and FULLTEXT search indexes exist (safe idempotent upgrade).
+ */
+function ensure_substitutes_and_clinical_meds_schema(mysqli $conn): void
+{
+    if (!empty($_SESSION['schema_substitutes_ok'])) {
+        return;
+    }
+    try {
+        $medCols = [];
+        if ($resM = $conn->query('SHOW COLUMNS FROM `meds`')) {
+            while ($row = $resM->fetch_assoc()) {
+                $medCols[$row['Field']] = true;
+            }
+            $resM->free();
+        }
+        $medAlters = [
+            'dosage_form' => "ADD COLUMN `dosage_form` VARCHAR(60) NOT NULL DEFAULT '' AFTER `contraindications`",
+            'pack_size' => "ADD COLUMN `pack_size` VARCHAR(60) NOT NULL DEFAULT '' AFTER `dosage_form`",
+            'manufacturer' => "ADD COLUMN `manufacturer` VARCHAR(120) NOT NULL DEFAULT '' AFTER `pack_size`",
+            'uses' => 'ADD COLUMN `uses` TEXT DEFAULT NULL AFTER `manufacturer`',
+            'side_effects' => 'ADD COLUMN `side_effects` TEXT DEFAULT NULL AFTER `uses`',
+            'storage_conditions' => "ADD COLUMN `storage_conditions` VARCHAR(200) NOT NULL DEFAULT 'Store below 25°C in a dry place' AFTER `side_effects`",
+            'storage_category' => "ADD COLUMN `storage_category` ENUM('Room Temp', 'Cold Chain') NOT NULL DEFAULT 'Room Temp' AFTER `storage_conditions`",
+            'pregnancy_lactation_notes' => 'ADD COLUMN `pregnancy_lactation_notes` TEXT DEFAULT NULL AFTER `storage_category`',
+        ];
+        foreach ($medAlters as $col => $clause) {
+            if (!isset($medCols[$col])) {
+                $conn->query('ALTER TABLE `meds` ' . $clause);
+            }
+        }
+
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `salts` (
+              `salt_id` INT NOT NULL AUTO_INCREMENT,
+              `salt_name` VARCHAR(120) NOT NULL,
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`salt_id`),
+              UNIQUE KEY `uq_salt_name` (`salt_name`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `med_salts` (
+              `med_id` INT NOT NULL,
+              `salt_id` INT NOT NULL,
+              `strength` VARCHAR(40) NOT NULL DEFAULT '',
+              PRIMARY KEY (`med_id`, `salt_id`),
+              KEY `idx_ms_salt_strength` (`salt_id`, `strength`),
+              CONSTRAINT `fk_ms_med` FOREIGN KEY (`med_id`) REFERENCES `meds` (`med_id`)
+                ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT `fk_ms_salt` FOREIGN KEY (`salt_id`) REFERENCES `salts` (`salt_id`)
+                ON DELETE CASCADE ON UPDATE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        // Add FULLTEXT indexes idempotently for fast global Ctrl+K search
+        $ftChecks = [
+            ['meds', 'ft_meds_search', 'ALTER TABLE `meds` ADD FULLTEXT KEY `ft_meds_search` (`med_name`, `composition`, `category`, `manufacturer`)'],
+            ['customer', 'ft_customer_search', 'ALTER TABLE `customer` ADD FULLTEXT KEY `ft_customer_search` (`c_fname`, `c_lname`, `c_phno`, `c_mail`)'],
+            ['suppliers', 'ft_suppliers_search', 'ALTER TABLE `suppliers` ADD FULLTEXT KEY `ft_suppliers_search` (`sup_name`, `sup_add`, `sup_mail`)'],
+        ];
+        foreach ($ftChecks as [$tbl, $idxName, $alterSql]) {
+            $resIdx = $conn->query("SHOW INDEX FROM `$tbl` WHERE Key_name = '$idxName'");
+            if ($resIdx && $resIdx->num_rows === 0) {
+                @$conn->query($alterSql);
+            }
+            if ($resIdx) {
+                $resIdx->free();
+            }
+        }
+
+        // Backfill med_salts from existing meds.composition when upgrading older databases
+        $resCnt = $conn->query('SELECT COUNT(*) AS c FROM `med_salts`');
+        $msCount = $resCnt ? (int)($resCnt->fetch_assoc()['c'] ?? 0) : 0;
+        if ($msCount === 0) {
+            if ($resAll = $conn->query("SELECT med_id, composition FROM meds WHERE composition <> ''")) {
+                while ($mr = $resAll->fetch_assoc()) {
+                    sync_med_salts($conn, (int)$mr['med_id'], (string)$mr['composition']);
+                }
+                $resAll->free();
+            }
+        }
+
+        $_SESSION['schema_substitutes_ok'] = true;
+    } catch (Throwable $e) {
+        // Ignore if permissions prohibit DDL.
+    }
+}
+
+/**
+ * Run all idempotent v2.1 - v2.7 schema checks in one call.
  */
 function ensure_pharmacy_upgrade_schema(mysqli $conn): void
 {
@@ -603,6 +694,313 @@ function ensure_pharmacy_upgrade_schema(mysqli $conn): void
     ensure_controlled_drug_schema($conn);
     ensure_clinical_profiles_schema($conn);
     ensure_notifications_schema($conn);
+    ensure_substitutes_and_clinical_meds_schema($conn);
+}
+
+/**
+ * Storage category helpers (Room Temp vs Cold Chain).
+ */
+function allowed_storage_categories(): array
+{
+    return ['Room Temp', 'Cold Chain'];
+}
+
+function normalize_storage_category($val): string
+{
+    $v = trim((string)$val);
+    return $v === 'Cold Chain' ? 'Cold Chain' : 'Room Temp';
+}
+
+function storage_category_badge_html(string $category, bool $showRoomTemp = false): string
+{
+    $norm = normalize_storage_category($category);
+    if ($norm === 'Cold Chain') {
+        return '<span class="badge badge-cold-chain" title="Cold Chain Storage Required (2°C–8°C)">&#10052; Cold Chain</span>';
+    }
+    if ($showRoomTemp) {
+        return '<span class="badge badge-neutral" title="Room Temperature Storage">Room Temp</span>';
+    }
+    return '';
+}
+
+/**
+ * Parse a composition string like "Paracetamol 500mg" or "Dextromethorphan 10mg + Chlorpheniramine 2mg / 5ml"
+ * into normalized [['salt' => string, 'strength' => string], ...] pairs.
+ */
+function parse_composition_to_salts(string $composition): array
+{
+    $clean = trim($composition);
+    if ($clean === '') {
+        return [];
+    }
+    // Strip trailing dosage base like "/ 5ml" when part of a syrup composition
+    $clean = preg_replace('/\s*\/\s*\d+\s*ml\b/i', '', $clean) ?? $clean;
+    $parts = preg_split('/\s*\+\s*/', $clean) ?: [];
+    $out = [];
+    $seen = [];
+
+    foreach ($parts as $rawPart) {
+        $p = trim($rawPart);
+        if ($p === '') {
+            continue;
+        }
+        // Normalize "Acetaminophen (Paracetamol) 500mg" -> "Paracetamol 500mg"
+        if (preg_match('/acetaminophen\s*\(\s*paracetamol\s*\)/i', $p)) {
+            $p = preg_replace('/acetaminophen\s*\(\s*paracetamol\s*\)/i', 'Paracetamol', $p) ?? $p;
+        } else {
+            // Remove parenthetical notes like "(NSAID)", "(Vitamin D3)"
+            $p = preg_replace('/\([^)]*\)/', '', $p) ?? $p;
+        }
+        $p = trim(preg_replace('/\s+/', ' ', $p) ?? $p);
+        if ($p === '') {
+            continue;
+        }
+
+        $saltName = $p;
+        $strength = '';
+        if (preg_match('/^(.+?)\s+(\d+(?:\.\d+)?\s*(?:mg|mcg|g|gm|ml|iu|%|u)(?:\s*\/\s*\d*\s*(?:ml|g))?)$/i', $p, $m)) {
+            $saltName = trim($m[1]);
+            $strength = preg_replace('/\s+/', '', strtolower(trim($m[2]))) ?? trim($m[2]);
+            // Keep uppercase IU for readability while comparisons normalize case
+            $strength = preg_replace('/iu/i', 'IU', $strength) ?? $strength;
+        }
+
+        // Strip common pharmaceutical salt-form suffixes so generic & brand match cleanly
+        $saltName = trim(preg_replace('/\b(trihydrate|hydrochloride|dihydrate|magnesium|sodium|potassium|hcl)\b/i', '', $saltName) ?? $saltName);
+        $saltName = trim(preg_replace('/\s+/', ' ', $saltName) ?? $saltName);
+        if ($saltName === '') {
+            continue;
+        }
+        $saltTitle = mb_convert_case($saltName, MB_CASE_TITLE, 'UTF-8');
+        $key = strtolower($saltTitle);
+        if (isset($seen[$key])) {
+            continue;
+        }
+        $seen[$key] = true;
+        $out[] = [
+            'salt' => mb_substr($saltTitle, 0, 120),
+            'strength' => mb_substr($strength, 0, 40),
+        ];
+    }
+    return $out;
+}
+
+/**
+ * Synchronize normalized `salts` and `med_salts` rows for a medicine from its composition string.
+ */
+function sync_med_salts(mysqli $conn, int $medId, string $composition): void
+{
+    if ($medId <= 0) {
+        return;
+    }
+    $pairs = parse_composition_to_salts($composition);
+
+    $stmtDel = $conn->prepare('DELETE FROM med_salts WHERE med_id = ?');
+    if ($stmtDel) {
+        $stmtDel->bind_param('i', $medId);
+        $stmtDel->execute();
+        $stmtDel->close();
+    }
+    if (empty($pairs)) {
+        return;
+    }
+
+    $stmtFind = $conn->prepare('SELECT salt_id FROM salts WHERE LOWER(salt_name) = LOWER(?) LIMIT 1');
+    $stmtNewSalt = $conn->prepare('INSERT INTO salts (salt_name) VALUES (?)');
+    $stmtLink = $conn->prepare(
+        'INSERT INTO med_salts (med_id, salt_id, strength) VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE strength = VALUES(strength)'
+    );
+
+    foreach ($pairs as $pair) {
+        $sName = $pair['salt'];
+        $strength = $pair['strength'];
+        $saltId = 0;
+
+        if ($stmtFind) {
+            $stmtFind->bind_param('s', $sName);
+            $stmtFind->execute();
+            $row = $stmtFind->get_result()->fetch_assoc();
+            if ($row) {
+                $saltId = (int)$row['salt_id'];
+            }
+        }
+        if ($saltId <= 0 && $stmtNewSalt) {
+            $stmtNewSalt->bind_param('s', $sName);
+            if ($stmtNewSalt->execute()) {
+                $saltId = (int)$conn->insert_id;
+            }
+        }
+        if ($saltId > 0 && $stmtLink) {
+            $stmtLink->bind_param('iis', $medId, $saltId, $strength);
+            $stmtLink->execute();
+        }
+    }
+
+    if ($stmtFind) $stmtFind->close();
+    if ($stmtNewSalt) $stmtNewSalt->close();
+    if ($stmtLink) $stmtLink->close();
+}
+
+/**
+ * Fetch normalized salts & strengths for a medicine.
+ */
+function get_med_salts(mysqli $conn, int $medId): array
+{
+    if ($medId <= 0) {
+        return [];
+    }
+    ensure_substitutes_and_clinical_meds_schema($conn);
+    $out = [];
+    $stmt = $conn->prepare(
+        'SELECT ms.salt_id, s.salt_name, ms.strength
+         FROM med_salts ms
+         INNER JOIN salts s ON s.salt_id = ms.salt_id
+         WHERE ms.med_id = ?
+         ORDER BY s.salt_name ASC'
+    );
+    if ($stmt) {
+        $stmt->bind_param('i', $medId);
+        $stmt->execute();
+        $res = $stmt->get_result();
+        while ($r = $res->fetch_assoc()) {
+            $out[] = $r;
+        }
+        $stmt->close();
+    }
+    return $out;
+}
+
+/**
+ * Check if a medicine is out of stock OR only has expired batches left on shelf.
+ */
+function medicine_availability_status(mysqli $conn, int $medId): array
+{
+    $stmt = $conn->prepare(
+        'SELECT m.med_qty,
+                (SELECT COUNT(*) FROM med_batches b WHERE b.med_id = m.med_id) AS total_batches,
+                (SELECT COALESCE(SUM(b.batch_qty), 0) FROM med_batches b WHERE b.med_id = m.med_id AND b.batch_qty > 0 AND b.exp_date > CURDATE()) AS valid_batch_qty
+         FROM meds m
+         WHERE m.med_id = ?
+         LIMIT 1'
+    );
+    if (!$stmt) {
+        return ['available' => true, 'reason' => 'ok'];
+    }
+    $stmt->bind_param('i', $medId);
+    $stmt->execute();
+    $row = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+
+    if (!$row) {
+        return ['available' => false, 'reason' => 'not_found'];
+    }
+    if ((int)$row['med_qty'] <= 0) {
+        return ['available' => false, 'reason' => 'out_of_stock'];
+    }
+    if ((int)$row['total_batches'] > 0 && (int)$row['valid_batch_qty'] <= 0) {
+        return ['available' => false, 'reason' => 'expired'];
+    }
+    return ['available' => true, 'reason' => 'ok'];
+}
+
+/**
+ * Find exact-match generic/brand substitutes sharing identical normalized (salt_id, strength) set.
+ * Sorted by selling price (cheapest first), with customer savings and pharmacy gross margin %.
+ */
+function find_medicine_substitutes(mysqli $conn, int $medId, bool $inStockOnly = true): array
+{
+    if ($medId <= 0) {
+        return [];
+    }
+    ensure_substitutes_and_clinical_meds_schema($conn);
+
+    // Fetch source medicine price + normalized salt signature
+    $stmtSrc = $conn->prepare(
+        "SELECT m.med_id, m.med_price,
+                (SELECT GROUP_CONCAT(CONCAT(ms.salt_id, ':', LOWER(REPLACE(TRIM(ms.strength), ' ', ''))) ORDER BY ms.salt_id ASC SEPARATOR '|')
+                 FROM med_salts ms WHERE ms.med_id = m.med_id) AS salt_sig
+         FROM meds m
+         WHERE m.med_id = ?
+         LIMIT 1"
+    );
+    if (!$stmtSrc) {
+        return [];
+    }
+    $stmtSrc->bind_param('i', $medId);
+    $stmtSrc->execute();
+    $src = $stmtSrc->get_result()->fetch_assoc();
+    $stmtSrc->close();
+
+    if (!$src || empty($src['salt_sig'])) {
+        return [];
+    }
+
+    $sourcePrice = round((float)$src['med_price'], 2);
+    $sig = (string)$src['salt_sig'];
+
+    $sql = "SELECT m.med_id, m.med_name, m.category, m.med_qty, m.med_price, m.mrp,
+                   m.hsn_code, m.gst_percent, m.location_rack, m.composition,
+                   m.manufacturer, m.pack_size, m.dosage_form, m.storage_category,
+                   COALESCE(m.drug_schedule, 'OTC') AS drug_schedule, m.requires_rx,
+                   (SELECT COUNT(*) FROM med_batches b WHERE b.med_id = m.med_id) AS total_batches,
+                   (SELECT COALESCE(SUM(b.batch_qty), 0) FROM med_batches b WHERE b.med_id = m.med_id AND b.batch_qty > 0 AND b.exp_date > CURDATE()) AS valid_batch_qty,
+                   (SELECT b.batch_no FROM med_batches b WHERE b.med_id = m.med_id AND b.batch_qty > 0 AND b.exp_date > CURDATE() ORDER BY b.exp_date ASC LIMIT 1) AS next_batch,
+                   (SELECT b.exp_date FROM med_batches b WHERE b.med_id = m.med_id AND b.batch_qty > 0 AND b.exp_date > CURDATE() ORDER BY b.exp_date ASC LIMIT 1) AS next_exp,
+                   (SELECT ROUND(SUM(b.batch_qty * b.unit_cost) / NULLIF(SUM(b.batch_qty), 0), 2)
+                    FROM med_batches b WHERE b.med_id = m.med_id AND b.batch_qty > 0 AND b.unit_cost > 0) AS active_unit_cost,
+                   (SELECT ROUND(p.p_cost / NULLIF(p.p_qty, 0), 2)
+                    FROM purchase p WHERE p.med_id = m.med_id AND p.p_qty > 0 ORDER BY p.pur_date DESC LIMIT 1) AS last_pur_cost
+            FROM meds m
+            INNER JOIN (
+                SELECT med_id,
+                       GROUP_CONCAT(CONCAT(salt_id, ':', LOWER(REPLACE(TRIM(strength), ' ', ''))) ORDER BY salt_id ASC SEPARATOR '|') AS sig
+                FROM med_salts
+                GROUP BY med_id
+                HAVING sig = ?
+            ) eq ON eq.med_id = m.med_id
+            WHERE m.med_id <> ?";
+
+    if ($inStockOnly) {
+        $sql .= ' AND m.med_qty > 0';
+    }
+    $sql .= ' ORDER BY m.med_price ASC, m.med_qty DESC, m.med_name ASC';
+
+    $subs = [];
+    $stmt = $conn->prepare($sql);
+    if ($stmt) {
+        $stmt->bind_param('si', $sig, $medId);
+        $stmt->execute();
+        $res = $stmt->get_result();
+        while ($r = $res->fetch_assoc()) {
+            // Exclude expired-only stock when inStockOnly is true
+            if ($inStockOnly && (int)$r['total_batches'] > 0 && (int)$r['valid_batch_qty'] <= 0) {
+                continue;
+            }
+            $altPrice = round((float)$r['med_price'], 2);
+            $gstRate = (float)($r['gst_percent'] ?? 0);
+            $netPrice = $gstRate > 0 ? round($altPrice / (1.0 + ($gstRate / 100.0)), 2) : $altPrice;
+            $unitCost = ($r['active_unit_cost'] !== null && (float)$r['active_unit_cost'] > 0)
+                ? (float)$r['active_unit_cost']
+                : (($r['last_pur_cost'] !== null && (float)$r['last_pur_cost'] > 0) ? (float)$r['last_pur_cost'] : round($altPrice * 0.65, 2));
+            $marginPct = $netPrice > 0 ? round((($netPrice - $unitCost) / $netPrice) * 100.0, 1) : 0.0;
+            $savingsAmt = round($sourcePrice - $altPrice, 2);
+            $savingsPct = $sourcePrice > 0 ? round(($savingsAmt / $sourcePrice) * 100.0, 1) : 0.0;
+
+            $r['med_id'] = (int)$r['med_id'];
+            $r['med_qty'] = (int)$r['med_qty'];
+            $r['med_price'] = $altPrice;
+            $r['mrp'] = (float)$r['mrp'] > 0 ? round((float)$r['mrp'], 2) : $altPrice;
+            $r['unit_cost'] = $unitCost;
+            $r['margin_pct'] = $marginPct;
+            $r['savings_amount'] = $savingsAmt;
+            $r['savings_pct'] = $savingsPct;
+            $r['requires_rx'] = (int)$r['requires_rx'] === 1;
+            $subs[] = $r;
+        }
+        $stmt->close();
+    }
+    return $subs;
 }
 
 /**

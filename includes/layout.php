@@ -452,6 +452,15 @@ function render_page_start(string $title, string $role, string $userLabel, strin
           <?php if ($headerActions !== ''): ?>
             <div class="page-header-actions"><?= $headerActions ?></div>
           <?php endif; ?>
+          <button type="button"
+                  class="btn btn-ghost btn-sm cmd-palette-trigger"
+                  id="cmd-palette-trigger"
+                  aria-label="Global quick search (Ctrl+K)"
+                  title="Quick Search (Ctrl+K)">
+            <?= icon('search', 15) ?>
+            <span class="cmd-trigger-text">Quick Search</span>
+            <kbd class="cmd-kbd">Ctrl+K</kbd>
+          </button>
           <div class="notif-center" id="notif-center">
             <button type="button"
                     class="icon-btn notif-bell-btn"

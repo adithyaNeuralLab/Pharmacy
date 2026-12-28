@@ -2566,6 +2566,161 @@ dialog.modal-dialog::backdrop {
   }
 }
 
+/* ==========================================================================
+   Cold Chain Storage Badge, Substitutes Panel & Global Ctrl+K Command Palette
+   ========================================================================== */
+
+.badge-cold-chain {
+  background: rgba(2, 132, 199, 0.14);
+  color: #0369a1;
+  border: 1px solid rgba(2, 132, 199, 0.35);
+}
+
+[data-theme="dark"] .badge-cold-chain {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.4);
+}
+
+.cmd-palette-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface-alt);
+}
+
+.cmd-kbd {
+  font-size: 0.7rem;
+  padding: 0.1rem 0.35rem;
+  border-radius: 4px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+dialog.cmd-palette-dialog {
+  max-inline-size: min(620px, calc(100dvw - 1.5rem));
+  margin-block-start: min(10dvh, 90px);
+}
+
+.cmd-palette-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.cmd-palette-input-row {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.7rem 0.9rem;
+  border-block-end: 1px solid var(--border-color);
+}
+
+.cmd-palette-icon {
+  color: var(--text-muted);
+  display: inline-flex;
+}
+
+.cmd-palette-input-row input[type="search"] {
+  border: 0;
+  background: transparent;
+  padding: 0.25rem 0;
+  min-block-size: 36px;
+  outline: none;
+}
+
+.cmd-palette-results {
+  max-block-size: min(440px, 60dvh);
+  overflow-y: auto;
+  padding: 0.45rem;
+}
+
+.cmd-palette-empty {
+  padding: 1.5rem 1rem;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 0.88rem;
+}
+
+.cmd-group-heading {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  padding: 0.45rem 0.65rem 0.25rem;
+}
+
+.cmd-result-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: var(--radius-sm);
+  text-decoration: none;
+  color: var(--text-primary);
+}
+
+.cmd-result-item:hover,
+.cmd-result-item.is-selected {
+  background: var(--accent-soft);
+}
+
+.cmd-result-main {
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+}
+
+.cmd-result-sub {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmd-palette-footer {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.5rem 0.9rem;
+  border-block-start: 1px solid var(--border-color);
+  background: var(--bg-surface-alt);
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.cmd-palette-footer kbd {
+  padding: 0.08rem 0.3rem;
+  border-radius: 4px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface);
+  font-size: 0.72rem;
+}
+
+.pos-substitutes-panel {
+  margin-block-end: 1rem;
+  padding: 0.85rem 0.95rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--accent);
+  background: var(--bg-surface-alt);
+}
+
+.pos-substitutes-panel[hidden] {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  .cmd-trigger-text,
+  .cmd-kbd {
+    display: none;
+  }
+}
+
 @media (forced-colors: active) {
   .nav-link.is-active,
   .chip-btn[aria-pressed="true"],

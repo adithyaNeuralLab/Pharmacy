@@ -25,6 +25,14 @@ $form = [
     'reorder_qty' => '100',
     'composition' => '',
     'contraindications' => '',
+    'dosage_form' => '',
+    'pack_size' => '',
+    'manufacturer' => '',
+    'uses' => '',
+    'side_effects' => '',
+    'storage_conditions' => 'Store below 25°C in a dry place',
+    'storage_category' => 'Room Temp',
+    'pregnancy_lactation_notes' => '',
     'drug_schedule' => 'OTC',
     'requires_rx' => '0',
 ];
@@ -47,6 +55,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
         $form['reorder_qty'] = trim($_POST['reorder_qty'] ?? '100');
         $form['composition'] = trim($_POST['composition'] ?? '');
         $form['contraindications'] = trim($_POST['contraindications'] ?? '');
+        $form['dosage_form'] = mb_substr(trim($_POST['dosage_form'] ?? ''), 0, 60);
+        $form['pack_size'] = mb_substr(trim($_POST['pack_size'] ?? ''), 0, 60);
+        $form['manufacturer'] = mb_substr(trim($_POST['manufacturer'] ?? ''), 0, 120);
+        $form['uses'] = trim($_POST['uses'] ?? '');
+        $form['side_effects'] = trim($_POST['side_effects'] ?? '');
+        $form['storage_conditions'] = mb_substr(trim($_POST['storage_conditions'] ?? 'Store below 25°C in a dry place'), 0, 200);
+        $form['storage_category'] = normalize_storage_category($_POST['storage_category'] ?? 'Room Temp');
+        $form['pregnancy_lactation_notes'] = trim($_POST['pregnancy_lactation_notes'] ?? '');
         $form['drug_schedule'] = normalize_drug_schedule($_POST['drug_schedule'] ?? 'OTC');
         $autoRx = is_rx_required_schedule($form['drug_schedule']);
         $form['requires_rx'] = ($autoRx || isset($_POST['requires_rx'])) ? '1' : '0';
@@ -63,6 +79,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
         $reorderQty = max(1, (int)$form['reorder_qty']);
         $barcodeParam = $form['barcode'] !== '' ? $form['barcode'] : null;
         $contraParam = $form['contraindications'] !== '' ? $form['contraindications'] : null;
+        $usesParam = $form['uses'] !== '' ? $form['uses'] : null;
+        $sideEffectsParam = $form['side_effects'] !== '' ? $form['side_effects'] : null;
+        $pregParam = $form['pregnancy_lactation_notes'] !== '' ? $form['pregnancy_lactation_notes'] : null;
         $drugSchedule = $form['drug_schedule'];
         $reqRx = (int)$form['requires_rx'];
 
@@ -74,11 +93,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
             $error = 'MRP cannot be lower than the unit selling price.';
         } else {
             $stmt = $conn->prepare(
-                'INSERT INTO meds (med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, min_stock, reorder_qty, composition, contraindications, drug_schedule, requires_rx)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                'INSERT INTO meds (med_id, med_name, med_qty, category, med_price, mrp, hsn_code, gst_percent, location_rack, barcode, min_stock, reorder_qty, composition, contraindications, dosage_form, pack_size, manufacturer, uses, side_effects, storage_conditions, storage_category, pregnancy_lactation_notes, drug_schedule, requires_rx)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
             );
             $stmt->bind_param(
-                'isisddsdssiisssi',
+                'isisddsdssiisssssssssssi',
                 $id,
                 $form['medname'],
                 $qty,
@@ -93,11 +112,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
                 $reorderQty,
                 $form['composition'],
                 $contraParam,
+                $form['dosage_form'],
+                $form['pack_size'],
+                $form['manufacturer'],
+                $usesParam,
+                $sideEffectsParam,
+                $form['storage_conditions'],
+                $form['storage_category'],
+                $pregParam,
                 $drugSchedule,
                 $reqRx
             );
             if ($stmt->execute()) {
                 $stmt->close();
+                sync_med_salts($conn, $id, $form['composition']);
                 audit_log('medicine_create', 'medicine', (string)$id, null, [
                     'med_id' => $id,
                     'med_name' => $form['medname'],
@@ -107,6 +135,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
                     'mrp' => $mrp,
                     'hsn_code' => $hsnCode,
                     'gst_percent' => $gstPercent,
+                    'storage_category' => $form['storage_category'],
                     'drug_schedule' => $drugSchedule,
                     'requires_rx' => $reqRx,
                     'location_rack' => $form['loc'],
@@ -215,8 +244,38 @@ render_page_start('Add New Medicine', 'admin', (string)$_SESSION['user'], 'Regis
       </div>
 
       <div class="form-field">
-        <label for="composition">Active Composition</label>
-        <input type="text" id="composition" name="composition" value="<?= e($form['composition']) ?>" placeholder="e.g., Acetaminophen 500mg">
+        <label for="composition">Active Salt Composition</label>
+        <input type="text" id="composition" name="composition" value="<?= e($form['composition']) ?>" placeholder="e.g., Paracetamol 500mg or Amoxicillin 500mg + Clavulanic Acid 125mg">
+        <span class="field-hint">Auto-normalized into <code>salts</code> / <code>med_salts</code> for generic substitute matching.</span>
+      </div>
+
+      <div class="form-field">
+        <label for="storage_category">Storage Category</label>
+        <select id="storage_category" name="storage_category">
+          <?php foreach (allowed_storage_categories() as $sc): ?>
+            <option value="<?= e($sc) ?>"<?= $form['storage_category'] === $sc ? ' selected' : '' ?>><?= e($sc) ?><?= $sc === 'Cold Chain' ? ' (2°C–8°C Refrigerated)' : ' (Standard Ambient)' ?></option>
+          <?php endforeach; ?>
+        </select>
+      </div>
+
+      <div class="form-field">
+        <label for="storage_conditions">Storage Conditions</label>
+        <input type="text" id="storage_conditions" name="storage_conditions" maxlength="200" value="<?= e($form['storage_conditions']) ?>" placeholder="e.g., Store below 25°C in a dry place">
+      </div>
+
+      <div class="form-field">
+        <label for="dosage_form">Dosage Form</label>
+        <input type="text" id="dosage_form" name="dosage_form" maxlength="60" value="<?= e($form['dosage_form']) ?>" placeholder="e.g., Film-Coated Tablet, Syrup, Pre-filled Pen">
+      </div>
+
+      <div class="form-field">
+        <label for="pack_size">Pack Size</label>
+        <input type="text" id="pack_size" name="pack_size" maxlength="60" value="<?= e($form['pack_size']) ?>" placeholder="e.g., Strip of 10 tablets, 100 ml bottle">
+      </div>
+
+      <div class="form-field">
+        <label for="manufacturer">Manufacturer</label>
+        <input type="text" id="manufacturer" name="manufacturer" maxlength="120" value="<?= e($form['manufacturer']) ?>" placeholder="e.g., Cipla Ltd, Sun Pharma">
       </div>
 
       <div class="form-field">
@@ -237,6 +296,21 @@ render_page_start('Add New Medicine', 'admin', (string)$_SESSION['user'], 'Regis
           <?php endforeach; ?>
         </select>
         <span class="field-hint">H, H1, X, and NDPS automatically enforce Valid Prescription (Rx).</span>
+      </div>
+
+      <div class="form-field span-full">
+        <label for="uses">Therapeutic Uses / Indications</label>
+        <textarea id="uses" name="uses" rows="2" placeholder="e.g., Relief of fever, mild to moderate pain..."><?= e($form['uses']) ?></textarea>
+      </div>
+
+      <div class="form-field span-full">
+        <label for="side_effects">Side Effects</label>
+        <textarea id="side_effects" name="side_effects" rows="2" placeholder="e.g., Drowsiness, nausea, dry mouth..."><?= e($form['side_effects']) ?></textarea>
+      </div>
+
+      <div class="form-field span-full">
+        <label for="pregnancy_lactation_notes">Pregnancy &amp; Lactation Notes</label>
+        <textarea id="pregnancy_lactation_notes" name="pregnancy_lactation_notes" rows="2" placeholder="e.g., Safe at therapeutic doses; consult physician in 3rd trimester..."><?= e($form['pregnancy_lactation_notes']) ?></textarea>
       </div>
 
       <div class="form-field span-full">

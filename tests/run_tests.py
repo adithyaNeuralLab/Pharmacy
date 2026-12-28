@@ -91,6 +91,8 @@ def run_static_checks(php_exe: str) -> None:
     assert "CREATE TABLE `customer_allergies`" in sql_text, "Missing customer_allergies table in pharmacy.sql"
     assert "CREATE TABLE `notifications`" in sql_text, "Missing notifications table in pharmacy.sql"
     assert "CREATE TABLE `notification_preferences`" in sql_text, "Missing notification_preferences table in pharmacy.sql"
+    assert "CREATE TABLE `salts`" in sql_text and "CREATE TABLE `med_salts`" in sql_text, "Missing salts/med_salts tables in pharmacy.sql"
+    assert "`storage_category`" in sql_text and "FULLTEXT KEY `ft_meds_search`" in sql_text, "Missing storage_category or FULLTEXT index in pharmacy.sql"
     assert "`blood_group`" in sql_text and "`known_allergies`" in sql_text and "`chronic_conditions`" in sql_text, "Missing clinical profile columns in pharmacy.sql"
     assert "`drug_schedule`" in sql_text and "'NDPS'" in sql_text, "Missing drug_schedule ENUM in pharmacy.sql"
     assert "`hsn_code`" in sql_text and "`gst_percent`" in sql_text and "`mrp`" in sql_text, "Missing GST/HSN/MRP columns in pharmacy.sql"
@@ -105,6 +107,7 @@ def run_static_checks(php_exe: str) -> None:
     assert "/^[=+\\-@\\t\\r]/" in js_text, "Missing CSV formula injection sanitization in app.js"
     assert "initSessionTimeoutMonitor" in js_text, "Missing session timeout monitor in app.js"
     assert "initNotificationCenter" in js_text and "visibilitychange" in js_text, "Missing notification polling/visibility pause in app.js"
+    assert "initCommandPalette" in js_text and "initSubstitutesModal" in js_text, "Missing command palette / substitutes modal in app.js"
     charts_js = (ROOT / "assets" / "js" / "charts.js").read_text(encoding="utf-8")
     charts_js_no_ns = charts_js.replace("http://www.w3.org/2000/svg", "")
     assert "PharmaciaCharts" in charts_js and "http://" not in charts_js_no_ns and "https://" not in charts_js_no_ns, "charts.js must be self-contained without CDN links"
@@ -144,9 +147,10 @@ def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> No
         r = anon.get(base_url + blocked, allow_redirects=False)
         assert r.status_code == 403, f"Expected 403 for {blocked}, got {r.status_code}"
 
-    # Unauthenticated notifications API must return 401 JSON
-    r_napi_anon = anon.get(base_url + "/notifications-api.php", allow_redirects=False)
-    assert r_napi_anon.status_code == 401, f"Unauthenticated /notifications-api.php returned {r_napi_anon.status_code}"
+    # Unauthenticated JSON endpoints must return 401
+    for api_path in ["/notifications-api.php", "/search-api.php?q=Paracetamol", "/substitutes-api.php?med_id=101"]:
+        r_api_anon = anon.get(base_url + api_path, allow_redirects=False)
+        assert r_api_anon.status_code == 401, f"Unauthenticated {api_path} returned {r_api_anon.status_code}"
 
     r_login = anon.get(base_url + "/mainpage.php")
     assert r_login.status_code == 200
@@ -166,7 +170,7 @@ def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> No
         "/audit-log.php", "/change-password.php", "/security-2fa.php",
         "/h1-register.php", "/controlled-reconciliation.php",
         "/doctor-view.php", "/doctor-add.php", "/doctor-report.php", "/patient-history.php",
-        "/notification-preferences.php", "/insights.php", "/pharm-performance.php",
+        "/notification-preferences.php", "/insights.php", "/pharm-performance.php", "/med-view.php?id=101",
         "/stockreport.php", "/expiryreport.php",
     ]
     for path in protected:
@@ -1275,6 +1279,91 @@ def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> No
     assert "COGS" not in r_ph_perf.text and "ABC Inventory" not in r_ph_perf.text
     r_adm_phperf = admin.get(base_url + "/pharm-performance.php", allow_redirects=False)
     assert r_adm_phperf.status_code in (302, 303), "Admin should redirect from pharmacist-only pharm-performance.php"
+
+    # ------------------------------------------------------------------
+    # 11. Generic Substitutes (Salts Normalization), Clinical med-view.php,
+    #     Cold Chain Badge & Global Ctrl+K Search API (RBAC + SQLi Safety)
+    # ------------------------------------------------------------------
+    print("[11/11] Testing salt normalization, substitute ordering/savings, med-view.php & Ctrl+K search API...")
+
+    # Add 3 test medicines: expensive same-salt substitute (930), out-of-stock same-salt (931), different-strength Cold Chain (932)
+    sub_meds = [
+        ("930", "Crocin Advance 500", "50", "22.00", "Paracetamol 500mg", "Room Temp", "Store below 25C"),
+        ("931", "Calpol 500 OOS", "0", "12.00", "Paracetamol 500mg", "Room Temp", "Store below 25C"),
+        ("932", "Dolo 650 ColdTest", "50", "16.00", "Paracetamol 650mg", "Cold Chain", "Refrigerate 2C-8C"),
+    ]
+    for mid, mname, mqty, msp, mcomp, mstor, mstcond in sub_meds:
+        p_ia = admin.get(base_url + "/inventory-add.php")
+        r_ia = admin.post(base_url + "/inventory-add.php", data={
+            "csrf_token": extract_csrf(p_ia.text),
+            "medid": mid, "medname": mname, "barcode": f"890999000{mid}0", "cat": "Tablet",
+            "qty": mqty, "sp": msp, "mrp": msp, "hsn_code": "30049099", "gst_percent": "12",
+            "loc": "Rack S-1", "min_stock": "10", "reorder_qty": "50",
+            "composition": mcomp, "contraindications": "Hepatic failure",
+            "dosage_form": "Film-Coated Tablet", "pack_size": "Strip of 15",
+            "manufacturer": "TestLabs Pharma", "storage_category": mstor,
+            "storage_conditions": mstcond, "uses": "Fever and mild pain relief",
+            "side_effects": "Rare mild nausea", "pregnancy_lactation_notes": "Safe at standard dose",
+            "drug_schedule": "OTC", "add": "1",
+        })
+        assert r_ia.status_code == 200 and mname in r_ia.text
+
+    # Verify normalized med_salts entries were auto-created
+    assert int(sql_scalar("SELECT COUNT(*) FROM med_salts WHERE med_id IN (101, 111, 930, 931, 932)")) == 5
+
+    # Substitute query correctness for Med 101 (Paracetamol 500mg, ₹18.50):
+    # Must return in-stock same-salt+strength sorted cheapest first: Dolo 500 (₹15.00) -> Crocin Advance 500 (₹22.00)
+    # Must EXCLUDE Calpol 500 OOS (qty 0) and Dolo 650 ColdTest (different strength 650mg)
+    r_sub_adm = admin.get(base_url + "/substitutes-api.php?med_id=101")
+    assert r_sub_adm.status_code == 200
+    sub_data = r_sub_adm.json()
+    assert sub_data["ok"] is True
+    sub_names = [s["med_name"] for s in sub_data["substitutes"]]
+    assert sub_names == ["Dolo 500 Tablet", "Crocin Advance 500"], f"Unexpected substitutes ordering/filtering: {sub_names}"
+    assert abs(sub_data["substitutes"][0]["savings_amount"] - 3.5) < 0.01
+    assert sub_data["substitutes"][0]["margin_pct"] is not None
+
+    # Pharmacist sees substitutes & customer savings, but NOT pharmacy unit_cost/margin_pct
+    r_sub_ph = ph.get(base_url + "/substitutes-api.php?med_id=101")
+    assert r_sub_ph.status_code == 200
+    sub_ph = r_sub_ph.json()
+    assert [s["med_name"] for s in sub_ph["substitutes"]] == ["Dolo 500 Tablet", "Crocin Advance 500"]
+    assert sub_ph["substitutes"][0]["margin_pct"] is None and sub_ph["substitutes"][0]["unit_cost"] is None
+
+    # Medicine detail page med-view.php renders clinical monograph, Cold Chain badge, batches, interactions & substitutes
+    r_mv_cold = admin.get(base_url + "/med-view.php?id=932")
+    assert r_mv_cold.status_code == 200
+    for txt_chk in ["Cold Chain", "Refrigerate 2C-8C", "Film-Coated Tablet", "Strip of 15", "TestLabs Pharma", "Fever and mild pain relief", "Rare mild nausea", "Safe at standard dose", "med-sales-trend-chart"]:
+        assert txt_chk in r_mv_cold.text, f"Missing '{txt_chk}' on med-view.php?id=932"
+
+    r_mv_101 = ph.get(base_url + "/med-view.php?id=101")
+    assert r_mv_101.status_code == 200 and "Dolo 500 Tablet" in r_mv_101.text and "Ibuprofen 400mg" in r_mv_101.text
+
+    # Global Quick-Search API (Ctrl+K): Admin searches across medicines, customers, invoices & suppliers
+    r_sq_med = admin.get(base_url + "/search-api.php?q=Paracetamol")
+    assert r_sq_med.status_code == 200 and any(g["key"] == "medicines" for g in r_sq_med.json()["groups"])
+    r_sq_cust = admin.get(base_url + "/search-api.php?q=Kavya")
+    assert r_sq_cust.status_code == 200 and any(g["key"] == "customers" for g in r_sq_cust.json()["groups"])
+    r_sq_sup = admin.get(base_url + "/search-api.php?q=MedCore")
+    assert r_sq_sup.status_code == 200 and any(g["key"] == "suppliers" for g in r_sq_sup.json()["groups"])
+    r_sq_inv = admin.get(base_url + f"/search-api.php?q={sale_id}")
+    assert r_sq_inv.status_code == 200 and any(g["key"] == "invoices" for g in r_sq_inv.json()["groups"])
+
+    # Pharmacist RBAC/IDOR on search-api.php: no suppliers, and cannot find Admin's invoice
+    r_ph_sup = ph.get(base_url + "/search-api.php?q=MedCore")
+    assert r_ph_sup.status_code == 200 and all(g["key"] != "suppliers" for g in r_ph_sup.json()["groups"]), "Pharmacist saw Suppliers in global search!"
+    r_ph_inv = ph.get(base_url + f"/search-api.php?q={sale_id}")
+    ph_inv_titles = [it["title"] for g in r_ph_inv.json()["groups"] if g["key"] == "invoices" for it in g["items"]]
+    assert all(f"#{sale_id} " not in t for t in ph_inv_titles), "Pharmacist saw Admin's invoice in global search!"
+
+    # SQL Injection fuzzing against search-api.php
+    for sqli_payload in ["' OR '1'='1", '%" UNION SELECT 1,2,3,4,5,6,7,8,9-- -', '+(-~*<>@"test', "'; DROP TABLE meds; --"]:
+        r_sqli = admin.get(base_url + "/search-api.php", params={"q": sqli_payload})
+        assert r_sqli.status_code == 200, f"SQLi payload caused HTTP {r_sqli.status_code}: {sqli_payload}"
+        sqli_json = r_sqli.json()
+        assert sqli_json["ok"] is True
+        if sqli_payload == "' OR '1'='1":
+            assert sqli_json["groups"] == [], f"SQLi payload returned unexpected rows: {sqli_json}"
 
     print("ALL SECURITY & INTEGRATION TESTS PASSED!")
 

@@ -10,6 +10,8 @@ CREATE DATABASE IF NOT EXISTS `pharmacy`
 USE `pharmacy`;
 
 SET FOREIGN_KEY_CHECKS = 0;
+DROP TABLE IF EXISTS `med_salts`;
+DROP TABLE IF EXISTS `salts`;
 DROP TABLE IF EXISTS `notification_preferences`;
 DROP TABLE IF EXISTS `notifications`;
 DROP TABLE IF EXISTS `customer_allergies`;
@@ -116,12 +118,45 @@ CREATE TABLE `meds` (
   `reorder_qty` INT NOT NULL DEFAULT 100,
   `composition` VARCHAR(255) NOT NULL DEFAULT '',
   `contraindications` TEXT DEFAULT NULL,
+  `dosage_form` VARCHAR(60) NOT NULL DEFAULT '',
+  `pack_size` VARCHAR(60) NOT NULL DEFAULT '',
+  `manufacturer` VARCHAR(120) NOT NULL DEFAULT '',
+  `uses` TEXT DEFAULT NULL,
+  `side_effects` TEXT DEFAULT NULL,
+  `storage_conditions` VARCHAR(200) NOT NULL DEFAULT 'Store below 25°C in a dry place',
+  `storage_category` ENUM('Room Temp', 'Cold Chain') NOT NULL DEFAULT 'Room Temp',
+  `pregnancy_lactation_notes` TEXT DEFAULT NULL,
   `drug_schedule` ENUM('OTC','G','H','H1','X','NDPS') NOT NULL DEFAULT 'OTC',
   `requires_rx` TINYINT(1) NOT NULL DEFAULT 0,
   PRIMARY KEY (`med_id`),
   UNIQUE KEY `uq_med_barcode` (`barcode`),
   KEY `idx_med_name` (`med_name`),
-  KEY `idx_med_qty` (`med_qty`)
+  KEY `idx_med_qty` (`med_qty`),
+  KEY `idx_med_storage` (`storage_category`),
+  FULLTEXT KEY `ft_meds_search` (`med_name`, `composition`, `category`, `manufacturer`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------------------------
+-- 4b. Normalized Salt Compositions & Many-to-Many Medicine Salts (Substitutes)
+-- ----------------------------------------------------------------------------
+CREATE TABLE `salts` (
+  `salt_id` INT NOT NULL AUTO_INCREMENT,
+  `salt_name` VARCHAR(120) NOT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`salt_id`),
+  UNIQUE KEY `uq_salt_name` (`salt_name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `med_salts` (
+  `med_id` INT NOT NULL,
+  `salt_id` INT NOT NULL,
+  `strength` VARCHAR(40) NOT NULL DEFAULT '',
+  PRIMARY KEY (`med_id`, `salt_id`),
+  KEY `idx_ms_salt_strength` (`salt_id`, `strength`),
+  CONSTRAINT `fk_ms_med` FOREIGN KEY (`med_id`) REFERENCES `meds` (`med_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_ms_salt` FOREIGN KEY (`salt_id`) REFERENCES `salts` (`salt_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------
@@ -133,7 +168,8 @@ CREATE TABLE `suppliers` (
   `sup_add` VARCHAR(255) NOT NULL,
   `sup_phno` VARCHAR(20) NOT NULL,
   `sup_mail` VARCHAR(100) NOT NULL,
-  PRIMARY KEY (`sup_id`)
+  PRIMARY KEY (`sup_id`),
+  FULLTEXT KEY `ft_suppliers_search` (`sup_name`, `sup_add`, `sup_mail`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------
@@ -232,7 +268,8 @@ CREATE TABLE `customer` (
   `c_phno` VARCHAR(20) NOT NULL,
   `c_mail` VARCHAR(100) NOT NULL,
   `loyalty_points` INT NOT NULL DEFAULT 0,
-  PRIMARY KEY (`c_id`)
+  PRIMARY KEY (`c_id`),
+  FULLTEXT KEY `ft_customer_search` (`c_fname`, `c_lname`, `c_phno`, `c_mail`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------
@@ -805,17 +842,50 @@ INSERT INTO `emplogin` (`e_id`, `e_username`, `e_pass`) VALUES
 (2, 'pharmacist', '$2y$12$TcXo8YmMvy8TovRj4Ox8xuE8ATs1gt1mtCpC5vAKRYsYAx7Od6TaC'),
 (3, 'rohan', '$2y$12$q.7lCZMgtnaVcFY1c5LEM..GZQ9wgeovArxFC7lfmLRVxlL4wcjZi');
 
-INSERT INTO `meds` (`med_id`, `med_name`, `med_qty`, `category`, `med_price`, `mrp`, `hsn_code`, `gst_percent`, `location_rack`, `barcode`, `min_stock`, `reorder_qty`, `composition`, `contraindications`, `drug_schedule`, `requires_rx`) VALUES
-(101, 'Paracetamol 500mg', 240, 'Tablet', 18.50, 18.50, '30049099', 12.00, 'Rack A-1', '8901010001015', 50, 150, 'Acetaminophen (Paracetamol) 500mg', 'Severe hepatic impairment, chronic alcohol dependency', 'OTC', 0),
-(102, 'Amoxicillin 250mg', 32, 'Capsule', 64.00, 64.00, '30041020', 12.00, 'Rack A-2', '8901010001022', 50, 100, 'Amoxicillin Trihydrate 250mg', 'Penicillin or beta-lactam hypersensitivity', 'H', 1),
-(103, 'Cough Relief Syrup 100ml', 85, 'Syrup', 112.00, 112.00, '30049069', 12.00, 'Rack B-1', '8901010001039', 40, 80, 'Dextromethorphan 10mg + Chlorpheniramine 2mg / 5ml', 'MAO inhibitor therapy within 14 days, narrow-angle glaucoma', 'G', 0),
-(104, 'Cetirizine 10mg', 18, 'Tablet', 24.00, 24.00, '30049099', 5.00, 'Rack A-3', '8901010001046', 50, 120, 'Cetirizine Hydrochloride 10mg', 'End-stage renal disease (CrCl < 10 ml/min)', 'OTC', 0),
-(105, 'Azithromycin 500mg', 110, 'Tablet', 95.00, 95.00, '30042064', 12.00, 'Rack C-1', '8901010001053', 40, 80, 'Azithromycin Dihydrate 500mg', 'History of cholestatic jaundice or QT prolongation', 'H1', 1),
-(106, 'Omeprazole 20mg', 40, 'Capsule', 52.50, 52.50, '30049099', 12.00, 'Rack C-2', '8901010001060', 50, 100, 'Omeprazole Magnesium 20mg', 'Known hypersensitivity to proton pump inhibitors', 'OTC', 0),
-(107, 'Vitamin D3 Drops', 60, 'Drops', 145.00, 145.00, '30045020', 18.00, 'Rack B-3', '8901010001077', 30, 60, 'Cholecalciferol (Vitamin D3) 800 IU/ml', 'Hypercalcemia, hypervitaminosis D', 'OTC', 0),
-(108, 'Ibuprofen 400mg', 155, 'Tablet', 32.00, 32.00, '30049099', 5.00, 'Rack A-4', '8901010001084', 50, 150, 'Ibuprofen 400mg (NSAID)', 'Active peptic ulcer, severe renal/heart failure, 3rd trimester pregnancy', 'OTC', 0),
-(109, 'Alprazolam 0.5mg', 45, 'Tablet', 48.00, 48.00, '30049099', 12.00, 'Vault X-1', '8901010001091', 20, 50, 'Alprazolam 0.5mg (Benzodiazepine)', 'Acute narrow-angle glaucoma, severe respiratory depression', 'X', 1),
-(110, 'Tramadol 50mg', 30, 'Capsule', 85.00, 85.00, '30049099', 12.00, 'Vault N-1', '8901010001107', 15, 40, 'Tramadol Hydrochloride 50mg', 'Acute intoxication with alcohol/opioids, uncontrolled epilepsy', 'NDPS', 1);
+INSERT INTO `meds` (`med_id`, `med_name`, `med_qty`, `category`, `med_price`, `mrp`, `hsn_code`, `gst_percent`, `location_rack`, `barcode`, `min_stock`, `reorder_qty`, `composition`, `contraindications`, `dosage_form`, `pack_size`, `manufacturer`, `uses`, `side_effects`, `storage_conditions`, `storage_category`, `pregnancy_lactation_notes`, `drug_schedule`, `requires_rx`) VALUES
+(101, 'Paracetamol 500mg', 240, 'Tablet', 18.50, 18.50, '30049099', 12.00, 'Rack A-1', '8901010001015', 50, 150, 'Paracetamol 500mg', 'Severe hepatic impairment, chronic alcohol dependency', 'Film-Coated Tablet', 'Strip of 15 tablets', 'Cipla Ltd', 'Relief of mild to moderate pain and fever (antipyretic & analgesic)', 'Rare: nausea, allergic rash; hepatotoxicity in overdose', 'Store below 25°C away from moisture', 'Room Temp', 'Generally considered safe in pregnancy and breastfeeding at therapeutic doses.', 'OTC', 0),
+(102, 'Amoxicillin 250mg', 32, 'Capsule', 64.00, 64.00, '30041020', 12.00, 'Rack A-2', '8901010001022', 50, 100, 'Amoxicillin 250mg', 'Penicillin or beta-lactam hypersensitivity', 'Hard Gelatin Capsule', 'Strip of 10 capsules', 'Sun Pharma', 'Broad-spectrum beta-lactam antibiotic for respiratory, ENT, and urinary tract infections', 'Diarrhea, nausea, mild skin rash', 'Store below 25°C in a dry place', 'Room Temp', 'Category B: compatible with pregnancy and lactation under physician guidance.', 'H', 1),
+(103, 'Cough Relief Syrup 100ml', 85, 'Syrup', 112.00, 112.00, '30049069', 12.00, 'Rack B-1', '8901010001039', 40, 80, 'Dextromethorphan 10mg + Chlorpheniramine 2mg', 'MAO inhibitor therapy within 14 days, narrow-angle glaucoma', 'Oral Syrup', '100 ml amber bottle', 'Dr. Reddy''s Labs', 'Symptomatic relief of dry cough and allergic upper respiratory congestion', 'Drowsiness, dry mouth, mild dizziness', 'Store below 30°C; keep tightly closed', 'Room Temp', 'Consult physician during 1st trimester or breastfeeding due to sedating antihistamine.', 'G', 0),
+(104, 'Cetirizine 10mg', 18, 'Tablet', 24.00, 24.00, '30049099', 5.00, 'Rack A-3', '8901010001046', 50, 120, 'Cetirizine 10mg', 'End-stage renal disease (CrCl < 10 ml/min)', 'Tablet', 'Strip of 10 tablets', 'GSK Pharma', 'Allergic rhinitis, urticaria, seasonal hay fever', 'Mild drowsiness, fatigue, dry mouth', 'Store below 25°C', 'Room Temp', 'Use only if clearly needed during pregnancy; small amounts enter breast milk.', 'OTC', 0),
+(105, 'Azithromycin 500mg', 110, 'Tablet', 95.00, 95.00, '30042064', 12.00, 'Rack C-1', '8901010001053', 40, 80, 'Azithromycin 500mg', 'History of cholestatic jaundice or QT prolongation', 'Film-Coated Tablet', 'Strip of 5 tablets', 'Alembic Pharma', 'Macrolide antibiotic for bacterial pneumonia, sinusitis, and skin infections', 'Abdominal cramping, loose stools, nausea', 'Store below 25°C in original blister', 'Room Temp', 'Generally safe in pregnancy when clinically indicated; monitor infant for GI symptoms.', 'H1', 1),
+(106, 'Omeprazole 20mg', 40, 'Capsule', 52.50, 52.50, '30049099', 12.00, 'Rack C-2', '8901010001060', 50, 100, 'Omeprazole 20mg', 'Known hypersensitivity to proton pump inhibitors', 'Enteric-Coated Capsule', 'Strip of 15 capsules', 'Zydus Cadila', 'GERD, peptic ulcer disease, acid reflux, H. pylori eradication adjunct', 'Headache, flatulence, mild abdominal discomfort', 'Store below 25°C protected from light and humidity', 'Room Temp', 'Use lowest effective dose if required during pregnancy/lactation.', 'OTC', 0),
+(107, 'Vitamin D3 Drops', 60, 'Drops', 145.00, 145.00, '30045020', 18.00, 'Rack B-3', '8901010001077', 30, 60, 'Cholecalciferol 800IU', 'Hypercalcemia, hypervitaminosis D', 'Oral Drops', '15 ml dropper bottle', 'Abbott Healthcare', 'Prevention and treatment of Vitamin D deficiency in infants and adults', 'Rare at recommended dose; excess causes hypercalcemia', 'Store below 25°C away from direct sunlight', 'Room Temp', 'Safe at recommended daily allowance during pregnancy and lactation.', 'OTC', 0),
+(108, 'Ibuprofen 400mg', 155, 'Tablet', 32.00, 32.00, '30049099', 5.00, 'Rack A-4', '8901010001084', 50, 150, 'Ibuprofen 400mg', 'Active peptic ulcer, severe renal/heart failure, 3rd trimester pregnancy', 'Sugar-Coated Tablet', 'Strip of 15 tablets', 'Abbott Healthcare', 'Anti-inflammatory analgesic for musculoskeletal pain, dental pain, and fever', 'Gastric irritation, heartburn, dyspepsia', 'Store below 25°C', 'Room Temp', 'Contraindicated in 3rd trimester of pregnancy; compatible with breastfeeding.', 'OTC', 0),
+(109, 'Alprazolam 0.5mg', 45, 'Tablet', 48.00, 48.00, '30049099', 12.00, 'Vault X-1', '8901010001091', 20, 50, 'Alprazolam 0.5mg', 'Acute narrow-angle glaucoma, severe respiratory depression', 'Uncoated Tablet', 'Strip of 10 tablets', 'Torrent Pharma', 'Short-term management of acute anxiety and panic disorders', 'Sedation, impaired coordination, dependence risk on prolonged use', 'Store below 25°C in locked Schedule X cabinet', 'Room Temp', 'Avoid in pregnancy and breastfeeding due to neonatal sedation/withdrawal risk.', 'X', 1),
+(110, 'Tramadol 50mg', 30, 'Capsule', 85.00, 85.00, '30049099', 12.00, 'Vault N-1', '8901010001107', 15, 40, 'Tramadol 50mg', 'Acute intoxication with alcohol/opioids, uncontrolled epilepsy', 'Capsule', 'Strip of 10 capsules', 'Zydus Cadila', 'Moderate to severe acute or chronic pain management', 'Dizziness, nausea, constipation, drowsiness', 'Store below 25°C in locked NDPS vault', 'Room Temp', 'Not recommended during pregnancy or lactation due to opioid transfer.', 'NDPS', 1),
+(111, 'Dolo 500 Tablet', 180, 'Tablet', 15.00, 15.00, '30049099', 12.00, 'Rack A-1', '8901010001114', 50, 150, 'Paracetamol 500mg', 'Severe hepatic impairment, chronic alcohol dependency', 'Tablet', 'Strip of 15 tablets', 'Micro Labs Ltd', 'Antipyretic and analgesic for fever, headache, and body ache', 'Rare: nausea, allergic skin rash', 'Store below 25°C in a dry place', 'Room Temp', 'Generally considered safe in pregnancy and breastfeeding at therapeutic doses.', 'OTC', 0),
+(112, 'Mox 250 Capsule', 95, 'Capsule', 52.00, 52.00, '30041020', 12.00, 'Rack A-2', '8901010001121', 40, 100, 'Amoxicillin 250mg', 'Penicillin or beta-lactam hypersensitivity', 'Capsule', 'Strip of 10 capsules', 'Sun Pharma', 'Bacterial infections of respiratory tract, ear, throat, and urinary tract', 'Mild diarrhea, nausea, rash', 'Store below 25°C away from moisture', 'Room Temp', 'Category B: compatible with pregnancy and lactation under physician guidance.', 'H', 1),
+(113, 'Insulin Glargine 100IU Pen', 25, 'Injection', 480.00, 480.00, '30043110', 5.00, 'Cold Fridge-1', '8901010001138', 10, 25, 'Insulin Glargine 100IU/ml', 'Hypoglycemia episodes, hypersensitivity to insulin glargine', 'Pre-filled Pen', '3 ml disposable pen', 'Sanofi India', 'Long-acting basal insulin analog for Type 1 and Type 2 diabetes mellitus', 'Hypoglycemia, injection-site lipodystrophy', 'Refrigerate at 2°C–8°C. Do not freeze. Keep in-use pen below 25°C for max 28 days.', 'Cold Chain', 'Use under close endocrinologist monitoring during pregnancy and lactation.', 'H', 1);
+
+INSERT INTO `salts` (`salt_id`, `salt_name`) VALUES
+(1, 'Paracetamol'),
+(2, 'Amoxicillin'),
+(3, 'Dextromethorphan'),
+(4, 'Chlorpheniramine'),
+(5, 'Cetirizine'),
+(6, 'Azithromycin'),
+(7, 'Omeprazole'),
+(8, 'Cholecalciferol'),
+(9, 'Ibuprofen'),
+(10, 'Alprazolam'),
+(11, 'Tramadol'),
+(12, 'Insulin Glargine');
+
+INSERT INTO `med_salts` (`med_id`, `salt_id`, `strength`) VALUES
+(101, 1, '500mg'),
+(102, 2, '250mg'),
+(103, 3, '10mg'),
+(103, 4, '2mg'),
+(104, 5, '10mg'),
+(105, 6, '500mg'),
+(106, 7, '20mg'),
+(107, 8, '800IU'),
+(108, 9, '400mg'),
+(109, 10, '0.5mg'),
+(110, 11, '50mg'),
+(111, 1, '500mg'),
+(112, 2, '250mg'),
+(113, 12, '100IU/ml');
 
 INSERT INTO `suppliers` (`sup_id`, `sup_name`, `sup_add`, `sup_phno`, `sup_mail`) VALUES
 (201, 'MedCore Distributors', 'Industrial Estate, Bengaluru', '9900112233', 'orders@medcore.in'),
@@ -836,7 +906,10 @@ INSERT INTO `med_batches` (`med_id`, `sup_id`, `batch_no`, `mfg_date`, `exp_date
 (108, 202, 'BCH-108A', DATE_SUB(CURDATE(), INTERVAL 250 DAY), DATE_ADD(CURDATE(), INTERVAL 75 DAY), 55, 19.00),
 (108, 202, 'BCH-108B', DATE_SUB(CURDATE(), INTERVAL 60 DAY), DATE_ADD(CURDATE(), INTERVAL 330 DAY), 100, 19.00),
 (109, 202, 'BCH-109A', DATE_SUB(CURDATE(), INTERVAL 45 DAY), DATE_ADD(CURDATE(), INTERVAL 320 DAY), 45, 28.00),
-(110, 203, 'BCH-110A', DATE_SUB(CURDATE(), INTERVAL 30 DAY), DATE_ADD(CURDATE(), INTERVAL 335 DAY), 30, 52.00);
+(110, 203, 'BCH-110A', DATE_SUB(CURDATE(), INTERVAL 30 DAY), DATE_ADD(CURDATE(), INTERVAL 335 DAY), 30, 52.00),
+(111, 201, 'BCH-111A', DATE_SUB(CURDATE(), INTERVAL 60 DAY), DATE_ADD(CURDATE(), INTERVAL 360 DAY), 180, 9.50),
+(112, 202, 'BCH-112A', DATE_SUB(CURDATE(), INTERVAL 45 DAY), DATE_ADD(CURDATE(), INTERVAL 290 DAY), 95, 31.00),
+(113, 203, 'BCH-113A', DATE_SUB(CURDATE(), INTERVAL 30 DAY), DATE_ADD(CURDATE(), INTERVAL 240 DAY), 25, 355.00);
 
 -- Disable purchase trigger temporarily while inserting initial stock matching seed quantities
 DROP TRIGGER IF EXISTS `trg_purchase_after_insert`;
