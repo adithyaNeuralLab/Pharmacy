@@ -867,7 +867,159 @@ function ensure_stock_control_schema(mysqli $conn): void
 }
 
 /**
- * Run all idempotent v2.1 - v2.8 schema checks in one call.
+ * Ensure supplier financial management tables (`grns`, `grn_items`, `purchase_invoices`,
+ * `supplier_payments`, `supplier_payment_allocations`) and PO partial-receiving columns exist.
+ */
+function ensure_supplier_finance_schema(mysqli $conn): void
+{
+    if (!empty($_SESSION['schema_supplier_finance_ok'])) {
+        return;
+    }
+    try {
+        // Ensure PO supports 'Partially Received' status & purchase_order_items has received_qty
+        $resPoCol = $conn->query("SHOW COLUMNS FROM `purchase_orders` LIKE 'status'");
+        if ($resPoCol && ($row = $resPoCol->fetch_assoc())) {
+            if (strpos((string)$row['Type'], 'Partially Received') === false) {
+                $conn->query("ALTER TABLE `purchase_orders` MODIFY COLUMN `status` ENUM('Draft', 'Ordered', 'Partially Received', 'Received', 'Cancelled') NOT NULL DEFAULT 'Draft'");
+            }
+            $resPoCol->free();
+        }
+        $resPoiCol = $conn->query("SHOW COLUMNS FROM `purchase_order_items` LIKE 'received_qty'");
+        if ($resPoiCol && $resPoiCol->num_rows === 0) {
+            $conn->query('ALTER TABLE `purchase_order_items` ADD COLUMN `received_qty` INT NOT NULL DEFAULT 0 AFTER `ordered_qty`');
+            $conn->query("UPDATE `purchase_order_items` poi INNER JOIN `purchase_orders` po ON po.po_id = poi.po_id SET poi.received_qty = poi.ordered_qty WHERE po.status = 'Received'");
+        }
+        if ($resPoiCol) {
+            $resPoiCol->free();
+        }
+
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `grns` (
+              `grn_id` INT NOT NULL AUTO_INCREMENT,
+              `grn_no` VARCHAR(40) NOT NULL,
+              `po_id` INT DEFAULT NULL,
+              `sup_id` INT NOT NULL,
+              `grn_date` DATE NOT NULL,
+              `notes` VARCHAR(255) DEFAULT NULL,
+              `created_by` VARCHAR(100) NOT NULL DEFAULT '',
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`grn_id`),
+              UNIQUE KEY `uq_grn_no` (`grn_no`),
+              KEY `idx_grn_sup` (`sup_id`, `grn_date`),
+              KEY `idx_grn_po` (`po_id`),
+              CONSTRAINT `fk_grn_sup` FOREIGN KEY (`sup_id`) REFERENCES `suppliers` (`sup_id`)
+                ON DELETE RESTRICT ON UPDATE CASCADE,
+              CONSTRAINT `fk_grn_po` FOREIGN KEY (`po_id`) REFERENCES `purchase_orders` (`po_id`)
+                ON DELETE SET NULL ON UPDATE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `grn_items` (
+              `grn_item_id` INT NOT NULL AUTO_INCREMENT,
+              `grn_id` INT NOT NULL,
+              `po_item_id` INT DEFAULT NULL,
+              `med_id` INT NOT NULL,
+              `batch_no` VARCHAR(60) NOT NULL,
+              `mfg_date` DATE NOT NULL,
+              `exp_date` DATE NOT NULL,
+              `accepted_qty` INT NOT NULL DEFAULT 0,
+              `rejected_qty` INT NOT NULL DEFAULT 0,
+              `free_qty` INT NOT NULL DEFAULT 0,
+              `mrp` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+              `purchase_rate` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+              `gst_percent` DECIMAL(5,2) NOT NULL DEFAULT 12.00,
+              `discount_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+              `line_total` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+              `effective_unit_cost` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+              `margin_pct` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+              PRIMARY KEY (`grn_item_id`),
+              KEY `idx_grni_med` (`med_id`),
+              CONSTRAINT `fk_grni_grn` FOREIGN KEY (`grn_id`) REFERENCES `grns` (`grn_id`)
+                ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT `fk_grni_poi` FOREIGN KEY (`po_item_id`) REFERENCES `purchase_order_items` (`po_item_id`)
+                ON DELETE SET NULL ON UPDATE CASCADE,
+              CONSTRAINT `fk_grni_med` FOREIGN KEY (`med_id`) REFERENCES `meds` (`med_id`)
+                ON DELETE RESTRICT ON UPDATE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `purchase_invoices` (
+              `invoice_id` INT NOT NULL AUTO_INCREMENT,
+              `sup_id` INT NOT NULL,
+              `po_id` INT DEFAULT NULL,
+              `grn_id` INT DEFAULT NULL,
+              `supplier_bill_no` VARCHAR(60) NOT NULL,
+              `bill_date` DATE NOT NULL,
+              `due_date` DATE NOT NULL,
+              `subtotal_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+              `gst_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+              `discount_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+              `freight_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+              `total_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+              `paid_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+              `status` ENUM('Unpaid', 'Partial', 'Paid') NOT NULL DEFAULT 'Unpaid',
+              `notes` VARCHAR(255) DEFAULT NULL,
+              `created_by` VARCHAR(100) NOT NULL DEFAULT '',
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`invoice_id`),
+              UNIQUE KEY `uq_sup_bill_no` (`sup_id`, `supplier_bill_no`),
+              KEY `idx_pinv_sup_due` (`sup_id`, `due_date`, `status`),
+              CONSTRAINT `fk_pinv_sup` FOREIGN KEY (`sup_id`) REFERENCES `suppliers` (`sup_id`)
+                ON DELETE RESTRICT ON UPDATE CASCADE,
+              CONSTRAINT `fk_pinv_po` FOREIGN KEY (`po_id`) REFERENCES `purchase_orders` (`po_id`)
+                ON DELETE SET NULL ON UPDATE CASCADE,
+              CONSTRAINT `fk_pinv_grn` FOREIGN KEY (`grn_id`) REFERENCES `grns` (`grn_id`)
+                ON DELETE SET NULL ON UPDATE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `supplier_payments` (
+              `payment_id` INT NOT NULL AUTO_INCREMENT,
+              `sup_id` INT NOT NULL,
+              `payment_date` DATE NOT NULL,
+              `payment_mode` ENUM('Cash', 'Bank', 'UPI', 'Cheque') NOT NULL DEFAULT 'Bank',
+              `reference_no` VARCHAR(80) DEFAULT NULL,
+              `amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+              `unallocated_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+              `is_advance` TINYINT(1) NOT NULL DEFAULT 0,
+              `notes` VARCHAR(255) DEFAULT NULL,
+              `created_by` VARCHAR(100) NOT NULL DEFAULT '',
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`payment_id`),
+              KEY `idx_spay_sup_date` (`sup_id`, `payment_date`),
+              CONSTRAINT `fk_spay_sup` FOREIGN KEY (`sup_id`) REFERENCES `suppliers` (`sup_id`)
+                ON DELETE RESTRICT ON UPDATE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `supplier_payment_allocations` (
+              `alloc_id` INT NOT NULL AUTO_INCREMENT,
+              `payment_id` INT NOT NULL,
+              `invoice_id` INT NOT NULL,
+              `allocated_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`alloc_id`),
+              KEY `idx_spa_pay` (`payment_id`),
+              KEY `idx_spa_inv` (`invoice_id`),
+              CONSTRAINT `fk_spa_pay` FOREIGN KEY (`payment_id`) REFERENCES `supplier_payments` (`payment_id`)
+                ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT `fk_spa_inv` FOREIGN KEY (`invoice_id`) REFERENCES `purchase_invoices` (`invoice_id`)
+                ON DELETE CASCADE ON UPDATE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $_SESSION['schema_supplier_finance_ok'] = true;
+    } catch (Throwable $e) {
+        // Ignore if permissions prohibit DDL.
+    }
+}
+
+/**
+ * Run all idempotent v2.1 - v2.9 schema checks in one call.
  */
 function ensure_pharmacy_upgrade_schema(mysqli $conn): void
 {
@@ -880,6 +1032,7 @@ function ensure_pharmacy_upgrade_schema(mysqli $conn): void
     ensure_notifications_schema($conn);
     ensure_substitutes_and_clinical_meds_schema($conn);
     ensure_stock_control_schema($conn);
+    ensure_supplier_finance_schema($conn);
 }
 
 /**

@@ -80,6 +80,30 @@ function nav_sections_for_role(string $role): array
                         'matches' => ['purchase-orders.php', 'po-view.php'],
                     ],
                     [
+                        'label' => 'GRN & Purchase Bills',
+                        'href' => 'grn.php',
+                        'icon' => 'package',
+                        'matches' => ['grn.php'],
+                    ],
+                    [
+                        'label' => 'Supplier Payments',
+                        'href' => 'supplier-payments.php',
+                        'icon' => 'receipt',
+                        'matches' => ['supplier-payments.php'],
+                    ],
+                    [
+                        'label' => 'Supplier Ledger',
+                        'href' => 'supplier-ledger.php',
+                        'icon' => 'history',
+                        'matches' => ['supplier-ledger.php'],
+                    ],
+                    [
+                        'label' => 'Purchase Price Intel',
+                        'href' => 'purchase-price-history.php',
+                        'icon' => 'chart',
+                        'matches' => ['purchase-price-history.php'],
+                    ],
+                    [
                         'label' => 'Stock Purchases',
                         'href' => 'purchase-view.php',
                         'icon' => 'package',

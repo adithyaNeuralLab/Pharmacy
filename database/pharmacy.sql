@@ -10,6 +10,11 @@ CREATE DATABASE IF NOT EXISTS `pharmacy`
 USE `pharmacy`;
 
 SET FOREIGN_KEY_CHECKS = 0;
+DROP TABLE IF EXISTS `supplier_payment_allocations`;
+DROP TABLE IF EXISTS `supplier_payments`;
+DROP TABLE IF EXISTS `purchase_invoices`;
+DROP TABLE IF EXISTS `grn_items`;
+DROP TABLE IF EXISTS `grns`;
 DROP TABLE IF EXISTS `stocktake_items`;
 DROP TABLE IF EXISTS `stocktake_sessions`;
 DROP TABLE IF EXISTS `stock_transfer_items`;
@@ -230,7 +235,7 @@ CREATE TABLE `purchase_orders` (
   `sup_id` INT NOT NULL,
   `order_date` DATE NOT NULL,
   `expected_date` DATE DEFAULT NULL,
-  `status` ENUM('Draft', 'Ordered', 'Received', 'Cancelled') NOT NULL DEFAULT 'Draft',
+  `status` ENUM('Draft', 'Ordered', 'Partially Received', 'Received', 'Cancelled') NOT NULL DEFAULT 'Draft',
   `total_cost` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `notes` VARCHAR(255) DEFAULT NULL,
   `created_by` VARCHAR(100) DEFAULT NULL,
@@ -246,6 +251,7 @@ CREATE TABLE `purchase_order_items` (
   `po_id` INT NOT NULL,
   `med_id` INT NOT NULL,
   `ordered_qty` INT NOT NULL,
+  `received_qty` INT NOT NULL DEFAULT 0,
   `unit_cost` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
   `batch_no` VARCHAR(60) DEFAULT NULL,
   `mfg_date` DATE DEFAULT NULL,
@@ -696,6 +702,118 @@ CREATE TABLE `stocktake_items` (
     ON DELETE SET NULL ON UPDATE CASCADE,
   CONSTRAINT `fk_stki_adj` FOREIGN KEY (`adj_id`) REFERENCES `stock_adjustments` (`adj_id`)
     ON DELETE SET NULL ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------------------------
+-- 19. Supplier Financial Management (GRNs, Purchase Invoices & Payments)
+-- ----------------------------------------------------------------------------
+CREATE TABLE `grns` (
+  `grn_id` INT NOT NULL AUTO_INCREMENT,
+  `grn_no` VARCHAR(40) NOT NULL,
+  `po_id` INT DEFAULT NULL,
+  `sup_id` INT NOT NULL,
+  `grn_date` DATE NOT NULL,
+  `notes` VARCHAR(255) DEFAULT NULL,
+  `created_by` VARCHAR(100) NOT NULL DEFAULT '',
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`grn_id`),
+  UNIQUE KEY `uq_grn_no` (`grn_no`),
+  KEY `idx_grn_sup` (`sup_id`, `grn_date`),
+  KEY `idx_grn_po` (`po_id`),
+  CONSTRAINT `fk_grn_sup` FOREIGN KEY (`sup_id`) REFERENCES `suppliers` (`sup_id`)
+    ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT `fk_grn_po` FOREIGN KEY (`po_id`) REFERENCES `purchase_orders` (`po_id`)
+    ON DELETE SET NULL ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `grn_items` (
+  `grn_item_id` INT NOT NULL AUTO_INCREMENT,
+  `grn_id` INT NOT NULL,
+  `po_item_id` INT DEFAULT NULL,
+  `med_id` INT NOT NULL,
+  `batch_no` VARCHAR(60) NOT NULL,
+  `mfg_date` DATE NOT NULL,
+  `exp_date` DATE NOT NULL,
+  `accepted_qty` INT NOT NULL DEFAULT 0,
+  `rejected_qty` INT NOT NULL DEFAULT 0,
+  `free_qty` INT NOT NULL DEFAULT 0,
+  `mrp` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `purchase_rate` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `gst_percent` DECIMAL(5,2) NOT NULL DEFAULT 12.00,
+  `discount_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `line_total` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `effective_unit_cost` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `margin_pct` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+  PRIMARY KEY (`grn_item_id`),
+  KEY `idx_grni_med` (`med_id`),
+  CONSTRAINT `fk_grni_grn` FOREIGN KEY (`grn_id`) REFERENCES `grns` (`grn_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_grni_poi` FOREIGN KEY (`po_item_id`) REFERENCES `purchase_order_items` (`po_item_id`)
+    ON DELETE SET NULL ON UPDATE CASCADE,
+  CONSTRAINT `fk_grni_med` FOREIGN KEY (`med_id`) REFERENCES `meds` (`med_id`)
+    ON DELETE RESTRICT ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `purchase_invoices` (
+  `invoice_id` INT NOT NULL AUTO_INCREMENT,
+  `sup_id` INT NOT NULL,
+  `po_id` INT DEFAULT NULL,
+  `grn_id` INT DEFAULT NULL,
+  `supplier_bill_no` VARCHAR(60) NOT NULL,
+  `bill_date` DATE NOT NULL,
+  `due_date` DATE NOT NULL,
+  `subtotal_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `gst_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `discount_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `freight_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `total_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `paid_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `status` ENUM('Unpaid', 'Partial', 'Paid') NOT NULL DEFAULT 'Unpaid',
+  `notes` VARCHAR(255) DEFAULT NULL,
+  `created_by` VARCHAR(100) NOT NULL DEFAULT '',
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`invoice_id`),
+  UNIQUE KEY `uq_sup_bill_no` (`sup_id`, `supplier_bill_no`),
+  KEY `idx_pinv_sup_due` (`sup_id`, `due_date`, `status`),
+  CONSTRAINT `fk_pinv_sup` FOREIGN KEY (`sup_id`) REFERENCES `suppliers` (`sup_id`)
+    ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT `fk_pinv_po` FOREIGN KEY (`po_id`) REFERENCES `purchase_orders` (`po_id`)
+    ON DELETE SET NULL ON UPDATE CASCADE,
+  CONSTRAINT `fk_pinv_grn` FOREIGN KEY (`grn_id`) REFERENCES `grns` (`grn_id`)
+    ON DELETE SET NULL ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `supplier_payments` (
+  `payment_id` INT NOT NULL AUTO_INCREMENT,
+  `sup_id` INT NOT NULL,
+  `payment_date` DATE NOT NULL,
+  `payment_mode` ENUM('Cash', 'Bank', 'UPI', 'Cheque') NOT NULL DEFAULT 'Bank',
+  `reference_no` VARCHAR(80) DEFAULT NULL,
+  `amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `unallocated_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `is_advance` TINYINT(1) NOT NULL DEFAULT 0,
+  `notes` VARCHAR(255) DEFAULT NULL,
+  `created_by` VARCHAR(100) NOT NULL DEFAULT '',
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`payment_id`),
+  KEY `idx_spay_sup_date` (`sup_id`, `payment_date`),
+  CONSTRAINT `fk_spay_sup` FOREIGN KEY (`sup_id`) REFERENCES `suppliers` (`sup_id`)
+    ON DELETE RESTRICT ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `supplier_payment_allocations` (
+  `alloc_id` INT NOT NULL AUTO_INCREMENT,
+  `payment_id` INT NOT NULL,
+  `invoice_id` INT NOT NULL,
+  `allocated_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`alloc_id`),
+  KEY `idx_spa_pay` (`payment_id`),
+  KEY `idx_spa_inv` (`invoice_id`),
+  CONSTRAINT `fk_spa_pay` FOREIGN KEY (`payment_id`) REFERENCES `supplier_payments` (`payment_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_spa_inv` FOREIGN KEY (`invoice_id`) REFERENCES `purchase_invoices` (`invoice_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ============================================================================
@@ -1170,3 +1288,21 @@ SELECT b.batch_id,
 FROM `med_batches` b
 INNER JOIN `meds` m ON m.med_id = b.med_id
 WHERE b.batch_qty > 0;
+
+INSERT INTO `grns` (`grn_id`, `grn_no`, `po_id`, `sup_id`, `grn_date`, `notes`, `created_by`) VALUES
+(1, 'GRN-2026-0001', NULL, 201, DATE_SUB(CURDATE(), INTERVAL 45 DAY), 'Initial Paracetamol & Cetirizine receipt', 'admin'),
+(2, 'GRN-2026-0002', NULL, 202, DATE_SUB(CURDATE(), INTERVAL 30 DAY), 'Antibiotic replenishment receipt', 'admin');
+
+INSERT INTO `grn_items` (`grn_id`, `po_item_id`, `med_id`, `batch_no`, `mfg_date`, `exp_date`, `accepted_qty`, `rejected_qty`, `free_qty`, `mrp`, `purchase_rate`, `gst_percent`, `discount_amt`, `line_total`, `effective_unit_cost`, `margin_pct`) VALUES
+(1, NULL, 101, 'BCH-101B', DATE_SUB(CURDATE(), INTERVAL 90 DAY), DATE_ADD(CURDATE(), INTERVAL 365 DAY), 140, 2, 10, 18.50, 11.79, 12.00, 0.00, 1848.67, 11.00, 33.40),
+(2, NULL, 102, 'BCH-102A', DATE_SUB(CURDATE(), INTERVAL 300 DAY), DATE_ADD(CURDATE(), INTERVAL 60 DAY), 32, 0, 0, 64.00, 38.00, 12.00, 0.00, 1361.92, 38.00, 33.50);
+
+INSERT INTO `purchase_invoices` (`invoice_id`, `sup_id`, `po_id`, `grn_id`, `supplier_bill_no`, `bill_date`, `due_date`, `subtotal_amt`, `gst_amt`, `discount_amt`, `freight_amt`, `total_amt`, `paid_amt`, `status`, `notes`, `created_by`) VALUES
+(1, 201, NULL, 1, 'MC-INV-2026-101', DATE_SUB(CURDATE(), INTERVAL 45 DAY), DATE_SUB(CURDATE(), INTERVAL 15 DAY), 1650.60, 198.07, 0.00, 150.00, 1998.67, 1000.00, 'Partial', 'Net 30 days supplier bill', 'admin'),
+(2, 202, NULL, 2, 'APX-2026-204', DATE_SUB(CURDATE(), INTERVAL 30 DAY), DATE_ADD(CURDATE(), INTERVAL 15 DAY), 1216.00, 145.92, 0.00, 0.00, 1361.92, 0.00, 'Unpaid', 'Net 45 days credit invoice', 'admin');
+
+INSERT INTO `supplier_payments` (`payment_id`, `sup_id`, `payment_date`, `payment_mode`, `reference_no`, `amount`, `unallocated_amt`, `is_advance`, `notes`, `created_by`) VALUES
+(1, 201, DATE_SUB(CURDATE(), INTERVAL 20 DAY), 'Bank', 'NEFT-88291033', 1000.00, 0.00, 0, 'Partial payment against MC-INV-2026-101', 'admin');
+
+INSERT INTO `supplier_payment_allocations` (`payment_id`, `invoice_id`, `allocated_amt`) VALUES
+(1, 1, 1000.00);

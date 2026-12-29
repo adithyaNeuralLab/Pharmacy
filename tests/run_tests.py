@@ -93,9 +93,10 @@ def run_static_checks(php_exe: str) -> None:
     assert "CREATE TABLE `notification_preferences`" in sql_text, "Missing notification_preferences table in pharmacy.sql"
     assert "CREATE TABLE `salts`" in sql_text and "CREATE TABLE `med_salts`" in sql_text, "Missing salts/med_salts tables in pharmacy.sql"
     assert "`storage_category`" in sql_text and "FULLTEXT KEY `ft_meds_search`" in sql_text, "Missing storage_category or FULLTEXT index in pharmacy.sql"
-    for tbl in ("stock_adjustments", "locations", "batch_location_stock", "stock_transfers", "stock_transfer_items", "stocktake_sessions", "stocktake_items"):
+    for tbl in ("stock_adjustments", "locations", "batch_location_stock", "stock_transfers", "stock_transfer_items", "stocktake_sessions", "stocktake_items", "grns", "grn_items", "purchase_invoices", "supplier_payments", "supplier_payment_allocations"):
         assert f"CREATE TABLE `{tbl}`" in sql_text, f"Missing {tbl} table in pharmacy.sql"
     assert (ROOT / "includes" / "stock_helpers.php").is_file(), "Missing includes/stock_helpers.php"
+    assert (ROOT / "includes" / "supplier_helpers.php").is_file(), "Missing includes/supplier_helpers.php"
     assert "`blood_group`" in sql_text and "`known_allergies`" in sql_text and "`chronic_conditions`" in sql_text, "Missing clinical profile columns in pharmacy.sql"
     assert "`drug_schedule`" in sql_text and "'NDPS'" in sql_text, "Missing drug_schedule ENUM in pharmacy.sql"
     assert "`hsn_code`" in sql_text and "`gst_percent`" in sql_text and "`mrp`" in sql_text, "Missing GST/HSN/MRP columns in pharmacy.sql"
@@ -175,6 +176,7 @@ def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> No
         "/doctor-view.php", "/doctor-add.php", "/doctor-report.php", "/patient-history.php",
         "/notification-preferences.php", "/insights.php", "/pharm-performance.php", "/med-view.php?id=101",
         "/stock-adjust.php", "/stocktake.php", "/stock-ledger.php", "/stock-transfers.php", "/barcode-labels.php",
+        "/grn.php", "/supplier-payments.php", "/supplier-ledger.php", "/purchase-price-history.php",
         "/stockreport.php", "/expiryreport.php",
     ]
     for path in protected:
@@ -589,8 +591,8 @@ def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> No
     r = ph.post(base_url + "/mainpage1.php", data={"csrf_token": extract_csrf(p.text), "uname": "pharmacist", "pwd": "pharma123", "submit": "1"})
     assert "Pharmacist Dashboard" in r.text
 
-    # Pharmacist blocked from Admin pages (including Settings, GST Report, Audit Log, Admin 2FA, Doctors, Doctor Sales Report, Insights & Stocktake)
-    for admin_only in ["/adminmainpage.php", "/employee-view.php", "/purchase-orders.php", "/salesreport.php", "/gstreport.php", "/settings.php", "/audit-log.php", "/security-2fa.php", "/pos1.php", "/inventory-add.php", "/doctor-view.php", "/doctor-add.php", "/doctor-update.php?id=1", "/doctor-report.php", "/insights.php", "/stocktake.php"]:
+    # Pharmacist blocked from Admin pages (including Settings, GST Report, Audit Log, Admin 2FA, Doctors, Doctor Sales Report, Insights, Stocktake & Supplier Finance)
+    for admin_only in ["/adminmainpage.php", "/employee-view.php", "/purchase-orders.php", "/salesreport.php", "/gstreport.php", "/settings.php", "/audit-log.php", "/security-2fa.php", "/pos1.php", "/inventory-add.php", "/doctor-view.php", "/doctor-add.php", "/doctor-update.php?id=1", "/doctor-report.php", "/insights.php", "/stocktake.php", "/grn.php", "/supplier-payments.php", "/supplier-ledger.php", "/purchase-price-history.php"]:
         ra = ph.get(base_url + admin_only, allow_redirects=False)
         assert ra.status_code in (302, 303), f"Pharmacist accessed admin-only {admin_only}!"
 
@@ -1501,6 +1503,147 @@ def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> No
     assert r_lbl.status_code == 200 and 'class="ean13-svg"' in r_lbl.text
     r_exp = admin.get(base_url + "/expiryreport.php?days=180")
     assert r_exp.status_code == 200 and "Return to Supplier Suggestions" in r_exp.text and "Return to Supplier" in r_exp.text
+
+    # ------------------------------------------------------------------
+    # 13. Supplier Financial Management: Partial PO Receiving & Auto-Close,
+    #     GRN + Free Scheme Qty -> med_batches, Partial/Advance Payments,
+    #     Supplier Ledger & Ageing Buckets, Price Alerts & Supplier Ratings
+    # ------------------------------------------------------------------
+    print("[13/13] Testing GRN, partial PO receiving, supplier payments, ledger ageing, price alerts & ratings...")
+
+    # Pharmacist POST to supplier-payments.php must be blocked (RBAC)
+    pay_cnt_before = int(sql_scalar("SELECT COUNT(*) FROM supplier_payments"))
+    r_ph_pay = ph.post(base_url + "/supplier-payments.php", data={
+        "sup_id": "201", "payment_date": today_iso, "payment_mode": "Cash", "amount": "50.00", "record_payment": "1",
+    }, allow_redirects=False)
+    assert r_ph_pay.status_code in (302, 303), "Pharmacist was able to POST to supplier-payments.php!"
+    assert int(sql_scalar("SELECT COUNT(*) FROM supplier_payments")) == pay_cnt_before
+
+    # Create a new PO for Supplier 201 (MedCore) with 40 units of Med 101 at ₹11.00
+    p_po_new = admin.get(base_url + "/purchase-orders.php")
+    r_po_new = admin.post(base_url + "/purchase-orders.php", data={
+        "csrf_token": extract_csrf(p_po_new.text),
+        "sup_id": "201",
+        "expected_date": "2027-01-15",
+        "notes": "Supplier Finance E2E PO",
+        "med_id[]": ["101"],
+        "ordered_qty[]": ["40"],
+        "unit_cost[]": ["11.00"],
+        "create_po": "1",
+    })
+    assert r_po_new.status_code == 200
+    fin_po_id = sql_scalar("SELECT MAX(po_id) FROM purchase_orders")
+    fin_poi_id = sql_scalar(f"SELECT po_item_id FROM purchase_order_items WHERE po_id = {fin_po_id} LIMIT 1")
+    med101_pre_po = int(sql_scalar("SELECT med_qty FROM meds WHERE med_id = 101"))
+
+    # Partial receive 15 units directly on po-view.php -> status becomes 'Partially Received'
+    p_pov = admin.get(base_url + f"/po-view.php?id={fin_po_id}")
+    assert p_pov.status_code == 200 and "Email to Supplier" in p_pov.text and "Receive via GRN + Bill" in p_pov.text
+    r_pov_part = admin.post(base_url + f"/po-view.php?id={fin_po_id}", data={
+        "csrf_token": extract_csrf(p_pov.text),
+        f"receive_qty[{fin_poi_id}]": "15",
+        "receive_po": "1",
+    })
+    assert r_pov_part.status_code == 200
+    assert sql_scalar(f"SELECT status FROM purchase_orders WHERE po_id = {fin_po_id}") == "Partially Received"
+    assert int(sql_scalar(f"SELECT received_qty FROM purchase_order_items WHERE po_item_id = {fin_poi_id}")) == 15
+    assert int(sql_scalar("SELECT med_qty FROM meds WHERE med_id = 101")) == med101_pre_po + 15
+
+    # Receive remaining 25 units via GRN + Purchase Invoice with 2 rejected & 5 free (scheme) at ₹13.00 (+18.2% vs ₹11.00)
+    # Taxable = 25 * 13.00 = 325.00; GST 12% = 39.00; Freight = 50.00 -> Grand Total = 414.00
+    # Shelf batch qty added = 25 accepted + 5 free = 30 (rejected 2 excluded from stock)
+    p_grn = admin.get(base_url + f"/grn.php?po_id={fin_po_id}")
+    assert p_grn.status_code == 200
+    r_grn = admin.post(base_url + f"/grn.php?po_id={fin_po_id}", data={
+        "csrf_token": extract_csrf(p_grn.text),
+        "sup_id": "201",
+        "po_id": fin_po_id,
+        "supplier_bill_no": "MC-BILL-TEST-01",
+        "bill_date": today_iso,
+        "due_date": "2027-02-15",
+        "bill_discount": "0.00",
+        "freight_amt": "50.00",
+        "notes": "Final PO delivery via GRN",
+        "med_id[]": ["101"],
+        "po_item_id[]": [fin_poi_id],
+        "batch_no[]": ["BCH-GRN-TEST"],
+        "mfg_date[]": ["2026-01-15"],
+        "exp_date[]": ["2028-12-31"],
+        "accepted_qty[]": ["25"],
+        "rejected_qty[]": ["2"],
+        "free_qty[]": ["5"],
+        "purchase_rate[]": ["13.00"],
+        "mrp[]": ["18.50"],
+        "gst_percent[]": ["12"],
+        "save_grn": "1",
+    })
+    assert r_grn.status_code == 200 and "MC-BILL-TEST-01" in r_grn.text
+    assert sql_scalar(f"SELECT status FROM purchase_orders WHERE po_id = {fin_po_id}") == "Received", "PO did not auto-close to Received after full GRN!"
+    assert int(sql_scalar("SELECT batch_qty FROM med_batches WHERE med_id = 101 AND batch_no = 'BCH-GRN-TEST'")) == 30
+    assert int(sql_scalar("SELECT med_qty FROM meds WHERE med_id = 101")) == med101_pre_po + 15 + 30
+    fin_inv_id = sql_scalar("SELECT invoice_id FROM purchase_invoices WHERE supplier_bill_no = 'MC-BILL-TEST-01' LIMIT 1")
+    assert sql_scalar(f"SELECT CONCAT(total_amt,'|',paid_amt,'|',status) FROM purchase_invoices WHERE invoice_id = {fin_inv_id}") == "414.00|0.00|Unpaid"
+
+    # Partial Payment #1: ₹200.00 allocated to MC-BILL-TEST-01 -> Partial (paid 200.00, balance 214.00)
+    p_sp = admin.get(base_url + "/supplier-payments.php?sup_id=201")
+    assert p_sp.status_code == 200 and "MC-BILL-TEST-01" in p_sp.text
+    r_sp1 = admin.post(base_url + "/supplier-payments.php", data={
+        "csrf_token": extract_csrf(p_sp.text),
+        "sup_id": "201",
+        "payment_date": today_iso,
+        "payment_mode": "UPI",
+        "reference_no": "UTR-SUP-PART1",
+        "amount": "200.00",
+        f"alloc[{fin_inv_id}]": "200.00",
+        "notes": "Part settlement 1",
+        "record_payment": "1",
+    })
+    assert "recorded." in r_sp1.text
+    assert sql_scalar(f"SELECT CONCAT(paid_amt,'|',status) FROM purchase_invoices WHERE invoice_id = {fin_inv_id}") == "200.00|Partial"
+
+    # Payment #2 (Settlement + Advance): ₹300.00 with ₹214.00 allocated to MC-BILL-TEST-01 -> Paid + ₹86.00 advance!
+    r_sp2 = admin.post(base_url + "/supplier-payments.php", data={
+        "csrf_token": extract_csrf(r_sp1.text),
+        "sup_id": "201",
+        "payment_date": today_iso,
+        "payment_mode": "Bank",
+        "reference_no": "NEFT-SUP-ADV2",
+        "amount": "300.00",
+        f"alloc[{fin_inv_id}]": "214.00",
+        "notes": "Final settlement + advance",
+        "record_payment": "1",
+    })
+    assert "Unallocated advance credit" in r_sp2.text
+    assert sql_scalar(f"SELECT CONCAT(paid_amt,'|',status) FROM purchase_invoices WHERE invoice_id = {fin_inv_id}") == "414.00|Paid"
+    assert sql_scalar("SELECT CONCAT(unallocated_amt,'|',is_advance) FROM supplier_payments WHERE reference_no = 'NEFT-SUP-ADV2' LIMIT 1") == "86.00|1"
+
+    # Verify Supplier Ledger running balance math & overdue ageing buckets via PHP CLI + HTTP + CSV
+    sup_led_cli = (
+        "require 'config.php'; require 'includes/supplier_helpers.php'; "
+        "$l = build_supplier_ledger($conn, 201); "
+        "$calc = round($l['totals']['total_credit'] - $l['totals']['total_debit'], 2); "
+        "if (abs($calc - $l['totals']['net_outstanding']) > 0.01) exit(41); "
+        "$last = end($l['entries']); "
+        "if (abs($last['balance'] - $l['totals']['net_outstanding']) > 0.01) exit(42); "
+        "if ($l['totals']['advance_balance'] < 86.0) exit(43); "
+        "if ($l['ageing']['0_30'] <= 0) exit(44); "
+        "echo 'SUP_LEDGER_OK';"
+    )
+    res_sled = subprocess.run([php_exe, "-r", sup_led_cli], cwd=str(ROOT), capture_output=True, text=True)
+    assert res_sled.returncode == 0 and "SUP_LEDGER_OK" in res_sled.stdout, f"Supplier ledger check failed: {res_sled.stdout} {res_sled.stderr}"
+
+    r_sled = admin.get(base_url + "/supplier-ledger.php?sup_id=201")
+    assert r_sled.status_code == 200 and "Overdue Ageing Buckets" in r_sled.text and "MC-BILL-TEST-01" in r_sled.text
+    r_sled_csv = admin.get(base_url + "/supplier-ledger.php?sup_id=201&export=csv")
+    assert r_sled_csv.status_code == 200 and "text/csv" in r_sled_csv.headers.get("Content-Type", "") and "MC-BILL-TEST-01" in r_sled_csv.text
+
+    # Purchase Price Intelligence shows Best Supplier comparison + triggers >10% price-increase alert on Med 101
+    r_pi = admin.get(base_url + "/purchase-price-history.php?threshold=10")
+    assert r_pi.status_code == 200 and "Best Supplier Comparison" in r_pi.text and "Paracetamol 500mg" in r_pi.text and "+18.2%" in r_pi.text
+
+    # Supplier list displays objective star rating & payable summary
+    r_sv = admin.get(base_url + "/supplier-view.php")
+    assert r_sv.status_code == 200 and "/ 5.0" in r_sv.text and "supplier-ledger.php?sup_id=201" in r_sv.text
 
     print("ALL SECURITY & INTEGRATION TESTS PASSED!")
 

@@ -69,7 +69,7 @@ $orderedCount = 0;
 $receivedCount = 0;
 foreach ($orders as $o) {
     if ($o['status'] === 'Draft') $draftCount++;
-    elseif ($o['status'] === 'Ordered') $orderedCount++;
+    elseif (in_array($o['status'], ['Ordered', 'Partially Received'], true)) $orderedCount++;
     elseif ($o['status'] === 'Received') $receivedCount++;
 }
 
@@ -185,7 +185,7 @@ render_page_start('Purchase Orders', 'admin', (string)$_SESSION['user'], 'Create
         <?php else: ?>
           <?php foreach ($orders as $row):
             $st = $row['status'];
-            $badge = $st === 'Received' ? 'badge-success' : ($st === 'Ordered' ? 'badge-info' : ($st === 'Cancelled' ? 'badge-danger' : 'badge-warning'));
+            $badge = $st === 'Received' ? 'badge-success' : ($st === 'Partially Received' ? 'badge-info' : ($st === 'Ordered' ? 'badge-info' : ($st === 'Cancelled' ? 'badge-danger' : 'badge-warning')));
           ?>
             <tr data-status="<?= e(strtolower($st)) ?>">
               <td class="num" data-value="<?= (int)$row['po_id'] ?>"><strong>#<?= (int)$row['po_id'] ?></strong></td>
