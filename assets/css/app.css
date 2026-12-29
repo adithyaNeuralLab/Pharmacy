@@ -2721,6 +2721,132 @@ dialog.cmd-palette-dialog {
   }
 }
 
+/* ==========================================================================
+   Printable EAN-13 Barcode & Shelf-Label Sheets (38x25mm, 50x25mm, A4 3x8)
+   ========================================================================== */
+
+.barcode-label-sheet {
+  display: grid;
+  gap: 0.6rem;
+}
+
+.label-sheet-a4-3x8 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.label-sheet-38x25 {
+  grid-template-columns: repeat(auto-fill, minmax(150px, 165px));
+}
+
+.label-sheet-50x25 {
+  grid-template-columns: repeat(auto-fill, minmax(190px, 210px));
+}
+
+.shelf-label {
+  background: #ffffff;
+  color: #0f172a;
+  border: 1px dashed #94a3b8;
+  border-radius: 6px;
+  padding: 0.4rem 0.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.shelf-label-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.35rem;
+  font-size: 0.66rem;
+}
+
+.shelf-label-store {
+  color: #475569;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shelf-label-mrp {
+  font-size: 0.72rem;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.shelf-label-name {
+  font-size: 0.78rem;
+  font-weight: 700;
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shelf-label-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.3rem;
+  font-size: 0.64rem;
+  color: #334155;
+}
+
+.shelf-label-barcode {
+  margin-block-start: 0.1rem;
+}
+
+.ean13-svg {
+  display: block;
+  inline-size: 100%;
+  max-block-size: 46px;
+  block-size: auto;
+}
+
+@media print {
+  .label-sheet-card {
+    border: 0 !important;
+    padding: 0 !important;
+  }
+
+  .label-sheet-38x25 {
+    grid-template-columns: repeat(auto-fill, 38mm);
+    gap: 2mm;
+  }
+
+  .label-sheet-38x25 .shelf-label {
+    inline-size: 38mm;
+    block-size: 25mm;
+    padding: 1.2mm;
+    border: 0.2mm solid #cbd5e1;
+  }
+
+  .label-sheet-50x25 {
+    grid-template-columns: repeat(auto-fill, 50mm);
+    gap: 2mm;
+  }
+
+  .label-sheet-50x25 .shelf-label {
+    inline-size: 50mm;
+    block-size: 25mm;
+    padding: 1.5mm;
+    border: 0.2mm solid #cbd5e1;
+  }
+
+  .label-sheet-a4-3x8 {
+    grid-template-columns: repeat(3, 1fr);
+    gap: 3mm;
+  }
+
+  .label-sheet-a4-3x8 .shelf-label {
+    min-block-size: 34mm;
+    border: 0.2mm solid #cbd5e1;
+  }
+}
+
 @media (forced-colors: active) {
   .nav-link.is-active,
   .chip-btn[aria-pressed="true"],

@@ -36,12 +36,35 @@ if ($isAdmin && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 );
                 $stmt->bind_param('iisssid', $medId, $supParam, $batchNo, $mfgDate, $expDate, $qty, $unitCost);
                 $stmt->execute();
+                $newBatchId = (int)$conn->insert_id;
                 $stmt->close();
 
                 $upd = $conn->prepare('UPDATE meds SET med_qty = med_qty + ? WHERE med_id = ?');
                 $upd->bind_param('ii', $qty, $medId);
                 $upd->execute();
                 $upd->close();
+
+                // Assign initial location stock (Cold Storage for Cold Chain meds, else Main Counter)
+                $locId = 1;
+                $stmtSt = $conn->prepare('SELECT storage_category FROM meds WHERE med_id = ? LIMIT 1');
+                if ($stmtSt) {
+                    $stmtSt->bind_param('i', $medId);
+                    $stmtSt->execute();
+                    $stRow = $stmtSt->get_result()->fetch_assoc();
+                    if ($stRow && ($stRow['storage_category'] ?? '') === 'Cold Chain') {
+                        $locId = 3;
+                    }
+                    $stmtSt->close();
+                }
+                $stmtBls = $conn->prepare(
+                    'INSERT INTO batch_location_stock (batch_id, location_id, qty) VALUES (?, ?, ?)
+                     ON DUPLICATE KEY UPDATE qty = qty + VALUES(qty)'
+                );
+                if ($stmtBls) {
+                    $stmtBls->bind_param('iii', $newBatchId, $locId, $qty);
+                    $stmtBls->execute();
+                    $stmtBls->close();
+                }
 
                 $conn->commit();
                 audit_log('stock_adjust', 'med_batch', $batchNo, null, [

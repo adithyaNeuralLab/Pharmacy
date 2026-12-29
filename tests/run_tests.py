@@ -93,6 +93,9 @@ def run_static_checks(php_exe: str) -> None:
     assert "CREATE TABLE `notification_preferences`" in sql_text, "Missing notification_preferences table in pharmacy.sql"
     assert "CREATE TABLE `salts`" in sql_text and "CREATE TABLE `med_salts`" in sql_text, "Missing salts/med_salts tables in pharmacy.sql"
     assert "`storage_category`" in sql_text and "FULLTEXT KEY `ft_meds_search`" in sql_text, "Missing storage_category or FULLTEXT index in pharmacy.sql"
+    for tbl in ("stock_adjustments", "locations", "batch_location_stock", "stock_transfers", "stock_transfer_items", "stocktake_sessions", "stocktake_items"):
+        assert f"CREATE TABLE `{tbl}`" in sql_text, f"Missing {tbl} table in pharmacy.sql"
+    assert (ROOT / "includes" / "stock_helpers.php").is_file(), "Missing includes/stock_helpers.php"
     assert "`blood_group`" in sql_text and "`known_allergies`" in sql_text and "`chronic_conditions`" in sql_text, "Missing clinical profile columns in pharmacy.sql"
     assert "`drug_schedule`" in sql_text and "'NDPS'" in sql_text, "Missing drug_schedule ENUM in pharmacy.sql"
     assert "`hsn_code`" in sql_text and "`gst_percent`" in sql_text and "`mrp`" in sql_text, "Missing GST/HSN/MRP columns in pharmacy.sql"
@@ -171,6 +174,7 @@ def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> No
         "/h1-register.php", "/controlled-reconciliation.php",
         "/doctor-view.php", "/doctor-add.php", "/doctor-report.php", "/patient-history.php",
         "/notification-preferences.php", "/insights.php", "/pharm-performance.php", "/med-view.php?id=101",
+        "/stock-adjust.php", "/stocktake.php", "/stock-ledger.php", "/stock-transfers.php", "/barcode-labels.php",
         "/stockreport.php", "/expiryreport.php",
     ]
     for path in protected:
@@ -585,8 +589,8 @@ def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> No
     r = ph.post(base_url + "/mainpage1.php", data={"csrf_token": extract_csrf(p.text), "uname": "pharmacist", "pwd": "pharma123", "submit": "1"})
     assert "Pharmacist Dashboard" in r.text
 
-    # Pharmacist blocked from Admin pages (including Settings, GST Report, Audit Log, Admin 2FA, Doctors, Doctor Sales Report & Insights)
-    for admin_only in ["/adminmainpage.php", "/employee-view.php", "/purchase-orders.php", "/salesreport.php", "/gstreport.php", "/settings.php", "/audit-log.php", "/security-2fa.php", "/pos1.php", "/inventory-add.php", "/doctor-view.php", "/doctor-add.php", "/doctor-update.php?id=1", "/doctor-report.php", "/insights.php"]:
+    # Pharmacist blocked from Admin pages (including Settings, GST Report, Audit Log, Admin 2FA, Doctors, Doctor Sales Report, Insights & Stocktake)
+    for admin_only in ["/adminmainpage.php", "/employee-view.php", "/purchase-orders.php", "/salesreport.php", "/gstreport.php", "/settings.php", "/audit-log.php", "/security-2fa.php", "/pos1.php", "/inventory-add.php", "/doctor-view.php", "/doctor-add.php", "/doctor-update.php?id=1", "/doctor-report.php", "/insights.php", "/stocktake.php"]:
         ra = ph.get(base_url + admin_only, allow_redirects=False)
         assert ra.status_code in (302, 303), f"Pharmacist accessed admin-only {admin_only}!"
 
@@ -1364,6 +1368,139 @@ def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> No
         assert sqli_json["ok"] is True
         if sqli_payload == "' OR '1'='1":
             assert sqli_json["groups"] == [], f"SQLi payload returned unexpected rows: {sqli_json}"
+
+    # ------------------------------------------------------------------
+    # 12. Stock Control Tools: Adjustments Approval Flow, Stocktake,
+    #     Stock Ledger Balance == meds.med_qty, Multi-Location Transfers
+    #     Keeping Total Stock Constant, EAN-13 SVG Labels & Expiry Returns
+    # ------------------------------------------------------------------
+    print("[12/12] Testing stock adjustments approval flow, stocktake, stock ledger, transfers & EAN-13 labels...")
+
+    bch_101b_id = sql_scalar("SELECT batch_id FROM med_batches WHERE med_id = 101 AND batch_no = 'BCH-101B' LIMIT 1")
+    med101_qty_before = int(sql_scalar("SELECT med_qty FROM meds WHERE med_id = 101"))
+    bch101b_qty_before = int(sql_scalar(f"SELECT batch_qty FROM med_batches WHERE batch_id = {bch_101b_id}"))
+
+    # 1. Pharmacist submits a 'damage' adjustment request for 3 units -> MUST stay Pending & NOT change stock!
+    p_ph_adj = ph.get(base_url + "/stock-adjust.php")
+    assert p_ph_adj.status_code == 200
+    r_ph_req = ph.post(base_url + "/stock-adjust.php", data={
+        "csrf_token": extract_csrf(p_ph_adj.text),
+        "med_id": "101",
+        "batch_id": bch_101b_id,
+        "location_id": "1",
+        "reason_code": "damage",
+        "qty": "3",
+        "notes": "Broken blister strip during dispensing",
+        "submit_adjustment": "1",
+    })
+    assert "submitted for Administrator approval" in r_ph_req.text
+    pending_adj_id = sql_scalar("SELECT MAX(adj_id) FROM stock_adjustments")
+    assert sql_scalar(f"SELECT status FROM stock_adjustments WHERE adj_id = {pending_adj_id}") == "Pending"
+    assert int(sql_scalar("SELECT med_qty FROM meds WHERE med_id = 101")) == med101_qty_before
+    assert int(sql_scalar(f"SELECT batch_qty FROM med_batches WHERE batch_id = {bch_101b_id}")) == bch101b_qty_before
+
+    # Pharmacist CANNOT approve their own request
+    r_ph_app = ph.post(base_url + "/stock-adjust.php", data={
+        "csrf_token": extract_csrf(r_ph_req.text),
+        "adj_id": pending_adj_id,
+        "approve_adj": "1",
+    })
+    assert "Only Administrators can approve" in r_ph_app.text
+    assert sql_scalar(f"SELECT status FROM stock_adjustments WHERE adj_id = {pending_adj_id}") == "Pending"
+
+    # Admin approves request -> updates med_batches, batch_location_stock & meds.med_qty and logs audit_log!
+    p_adm_adj = admin.get(base_url + "/stock-adjust.php")
+    r_adm_app = admin.post(base_url + "/stock-adjust.php", data={
+        "csrf_token": extract_csrf(p_adm_adj.text),
+        "adj_id": pending_adj_id,
+        "approve_adj": "1",
+    })
+    assert "Approved adjustment #" in r_adm_app.text
+    assert sql_scalar(f"SELECT status FROM stock_adjustments WHERE adj_id = {pending_adj_id}") == "Approved"
+    assert int(sql_scalar("SELECT med_qty FROM meds WHERE med_id = 101")) == med101_qty_before - 3
+    assert int(sql_scalar(f"SELECT batch_qty FROM med_batches WHERE batch_id = {bch_101b_id}")) == bch101b_qty_before - 3
+    assert int(sql_scalar(f"SELECT COUNT(*) FROM audit_log WHERE action = 'stock_adjustment_approved' AND entity_id = '{pending_adj_id}'")) == 1
+
+    # 2. Multi-location stock transfer keeps total stock strictly constant
+    med101_before_tr = int(sql_scalar("SELECT med_qty FROM meds WHERE med_id = 101"))
+    bch_before_tr = int(sql_scalar(f"SELECT batch_qty FROM med_batches WHERE batch_id = {bch_101b_id}"))
+    loc_sum_before = int(sql_scalar(f"SELECT COALESCE(SUM(qty), 0) FROM batch_location_stock WHERE batch_id = {bch_101b_id}"))
+    main_loc_before = int(sql_scalar(f"SELECT COALESCE(qty, 0) FROM batch_location_stock WHERE batch_id = {bch_101b_id} AND location_id = 1"))
+
+    p_tr = admin.get(base_url + "/stock-transfers.php")
+    assert p_tr.status_code == 200
+    r_tr = admin.post(base_url + "/stock-transfers.php", data={
+        "csrf_token": extract_csrf(p_tr.text),
+        "batch_id": bch_101b_id,
+        "from_location_id": "1",
+        "to_location_id": "2",
+        "qty": "10",
+        "notes": "Move reserve stock to Back Store",
+        "create_transfer": "1",
+    })
+    assert "total stock unchanged" in r_tr.text
+    assert int(sql_scalar("SELECT med_qty FROM meds WHERE med_id = 101")) == med101_before_tr
+    assert int(sql_scalar(f"SELECT batch_qty FROM med_batches WHERE batch_id = {bch_101b_id}")) == bch_before_tr
+    assert int(sql_scalar(f"SELECT COALESCE(SUM(qty), 0) FROM batch_location_stock WHERE batch_id = {bch_101b_id}")) == loc_sum_before
+    assert int(sql_scalar(f"SELECT qty FROM batch_location_stock WHERE batch_id = {bch_101b_id} AND location_id = 1")) == main_loc_before - 10
+    assert int(sql_scalar(f"SELECT qty FROM batch_location_stock WHERE batch_id = {bch_101b_id} AND location_id = 2")) == 10
+
+    # 3. Stock Ledger running balance equals meds.med_qty (verified via CLI helper + HTTP + CSV)
+    ledger_cli = (
+        "require 'config.php'; require 'includes/stock_helpers.php'; "
+        "foreach ([101, 102, 111, 901] as $mid) { "
+        "  $l = build_stock_ledger($conn, $mid); "
+        "  $dbQty = (int)$conn->query(\"SELECT med_qty FROM meds WHERE med_id = $mid\")->fetch_assoc()['med_qty']; "
+        "  if ($l['closing_balance'] !== $dbQty) exit(31); "
+        "} "
+        "$ean = normalize_ean13_code('8901010001015', 101); "
+        "$svg = generate_ean13_svg('8901010001015', 101); "
+        "if ($ean !== '8901010001013' || strpos($svg, '<svg') === false || strpos($svg, $ean) === false) exit(32); "
+        "echo 'STOCK_LEDGER_OK';"
+    )
+    res_led = subprocess.run([php_exe, "-r", ledger_cli], cwd=str(ROOT), capture_output=True, text=True)
+    assert res_led.returncode == 0 and "STOCK_LEDGER_OK" in res_led.stdout, f"Ledger/EAN13 check failed: {res_led.stdout} {res_led.stderr}"
+
+    r_led_page = admin.get(base_url + "/stock-ledger.php?med_id=101")
+    assert r_led_page.status_code == 200 and "Reconciled (Exact Match)" in r_led_page.text and "Adjustment" in r_led_page.text and "Transfer" in r_led_page.text
+    r_led_csv = admin.get(base_url + "/stock-ledger.php?med_id=101&export=csv")
+    assert r_led_csv.status_code == 200 and "text/csv" in r_led_csv.headers.get("Content-Type", "")
+
+    # 4. Physical Stocktake session -> save variance -> 1-click Post Adjustments
+    p_st = admin.get(base_url + "/stocktake.php")
+    r_st_new = admin.post(base_url + "/stocktake.php", data={
+        "csrf_token": extract_csrf(p_st.text),
+        "title": "Test Rack A-1 Count",
+        "rack_filter": "Rack A-1",
+        "create_session": "1",
+    })
+    assert "Created Stocktake Session #" in r_st_new.text
+    st_sess_id = sql_scalar("SELECT MAX(session_id) FROM stocktake_sessions")
+    st_item_id = sql_scalar(f"SELECT item_id FROM stocktake_items WHERE session_id = {st_sess_id} AND batch_id = {bch_101b_id} LIMIT 1")
+    sys_qty_item = int(sql_scalar(f"SELECT system_qty FROM stocktake_items WHERE item_id = {st_item_id}"))
+    med101_pre_st = int(sql_scalar("SELECT med_qty FROM meds WHERE med_id = 101"))
+
+    r_st_save = admin.post(base_url + f"/stocktake.php?session_id={st_sess_id}", data={
+        "csrf_token": extract_csrf(r_st_new.text),
+        "session_id": st_sess_id,
+        f"counted[{st_item_id}]": str(max(0, sys_qty_item - 2)),
+        "save_counts": "1",
+    })
+    assert "Saved counted quantities" in r_st_save.text
+    r_st_post = admin.post(base_url + f"/stocktake.php?session_id={st_sess_id}", data={
+        "csrf_token": extract_csrf(r_st_save.text),
+        "session_id": st_sess_id,
+        "post_session": "1",
+    })
+    assert "posted!" in r_st_post.text
+    assert sql_scalar(f"SELECT status FROM stocktake_sessions WHERE session_id = {st_sess_id}") == "Posted"
+    assert int(sql_scalar("SELECT med_qty FROM meds WHERE med_id = 101")) == med101_pre_st - 2
+
+    # 5. Pure-SVG EAN-13 Barcode Labels & Expiry Return-to-Supplier Suggestions
+    r_lbl = ph.get(base_url + "/barcode-labels.php")
+    assert r_lbl.status_code == 200 and 'class="ean13-svg"' in r_lbl.text
+    r_exp = admin.get(base_url + "/expiryreport.php?days=180")
+    assert r_exp.status_code == 200 and "Return to Supplier Suggestions" in r_exp.text and "Return to Supplier" in r_exp.text
 
     print("ALL SECURITY & INTEGRATION TESTS PASSED!")
 

@@ -10,6 +10,13 @@ CREATE DATABASE IF NOT EXISTS `pharmacy`
 USE `pharmacy`;
 
 SET FOREIGN_KEY_CHECKS = 0;
+DROP TABLE IF EXISTS `stocktake_items`;
+DROP TABLE IF EXISTS `stocktake_sessions`;
+DROP TABLE IF EXISTS `stock_transfer_items`;
+DROP TABLE IF EXISTS `stock_transfers`;
+DROP TABLE IF EXISTS `stock_adjustments`;
+DROP TABLE IF EXISTS `batch_location_stock`;
+DROP TABLE IF EXISTS `locations`;
 DROP TABLE IF EXISTS `med_salts`;
 DROP TABLE IF EXISTS `salts`;
 DROP TABLE IF EXISTS `notification_preferences`;
@@ -554,6 +561,143 @@ CREATE TABLE `notification_preferences` (
   UNIQUE KEY `uq_notif_pref` (`user_role`, `user_id`, `alert_type`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- ----------------------------------------------------------------------------
+-- 18. Multi-Location Inventory, Stock Transfers, Adjustments & Stocktake
+-- ----------------------------------------------------------------------------
+CREATE TABLE `locations` (
+  `location_id` INT NOT NULL AUTO_INCREMENT,
+  `name` VARCHAR(80) NOT NULL,
+  `code` VARCHAR(20) NOT NULL,
+  `location_type` ENUM('Counter', 'BackStore', 'ColdStorage', 'Branch') NOT NULL DEFAULT 'Counter',
+  `description` VARCHAR(200) DEFAULT NULL,
+  `is_default` TINYINT(1) NOT NULL DEFAULT 0,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`location_id`),
+  UNIQUE KEY `uq_loc_name` (`name`),
+  UNIQUE KEY `uq_loc_code` (`code`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `batch_location_stock` (
+  `batch_id` INT NOT NULL,
+  `location_id` INT NOT NULL,
+  `qty` INT NOT NULL DEFAULT 0,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`batch_id`, `location_id`),
+  KEY `idx_bls_loc` (`location_id`),
+  CONSTRAINT `fk_bls_batch` FOREIGN KEY (`batch_id`) REFERENCES `med_batches` (`batch_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_bls_loc` FOREIGN KEY (`location_id`) REFERENCES `locations` (`location_id`)
+    ON DELETE RESTRICT ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `stock_transfers` (
+  `transfer_id` INT NOT NULL AUTO_INCREMENT,
+  `transfer_no` VARCHAR(40) NOT NULL,
+  `from_location_id` INT NOT NULL,
+  `to_location_id` INT NOT NULL,
+  `notes` VARCHAR(255) DEFAULT NULL,
+  `created_by_role` ENUM('admin', 'pharmacist') NOT NULL DEFAULT 'admin',
+  `created_by_id` INT NOT NULL DEFAULT 1,
+  `created_by_name` VARCHAR(100) NOT NULL DEFAULT '',
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`transfer_id`),
+  UNIQUE KEY `uq_transfer_no` (`transfer_no`),
+  KEY `idx_st_from` (`from_location_id`),
+  KEY `idx_st_to` (`to_location_id`),
+  CONSTRAINT `fk_st_from` FOREIGN KEY (`from_location_id`) REFERENCES `locations` (`location_id`)
+    ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT `fk_st_to` FOREIGN KEY (`to_location_id`) REFERENCES `locations` (`location_id`)
+    ON DELETE RESTRICT ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `stock_transfer_items` (
+  `item_id` INT NOT NULL AUTO_INCREMENT,
+  `transfer_id` INT NOT NULL,
+  `med_id` INT NOT NULL,
+  `batch_id` INT DEFAULT NULL,
+  `batch_no` VARCHAR(60) DEFAULT NULL,
+  `qty` INT NOT NULL,
+  PRIMARY KEY (`item_id`),
+  KEY `idx_sti_med` (`med_id`),
+  CONSTRAINT `fk_sti_transfer` FOREIGN KEY (`transfer_id`) REFERENCES `stock_transfers` (`transfer_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_sti_med` FOREIGN KEY (`med_id`) REFERENCES `meds` (`med_id`)
+    ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT `fk_sti_batch` FOREIGN KEY (`batch_id`) REFERENCES `med_batches` (`batch_id`)
+    ON DELETE SET NULL ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `stocktake_sessions` (
+  `session_id` INT NOT NULL AUTO_INCREMENT,
+  `title` VARCHAR(140) NOT NULL,
+  `rack_filter` VARCHAR(60) DEFAULT NULL,
+  `status` ENUM('Open', 'Posted', 'Cancelled') NOT NULL DEFAULT 'Open',
+  `created_by` VARCHAR(100) NOT NULL DEFAULT '',
+  `posted_by` VARCHAR(100) DEFAULT NULL,
+  `posted_at` DATETIME DEFAULT NULL,
+  `notes` VARCHAR(255) DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`session_id`),
+  KEY `idx_st_sess_status` (`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `stock_adjustments` (
+  `adj_id` INT NOT NULL AUTO_INCREMENT,
+  `med_id` INT NOT NULL,
+  `batch_id` INT DEFAULT NULL,
+  `batch_no` VARCHAR(60) DEFAULT NULL,
+  `location_id` INT DEFAULT NULL,
+  `reason_code` ENUM('damage', 'theft', 'expired_writeoff', 'sample', 'found_stock', 'stocktake_variance') NOT NULL,
+  `qty_change` INT NOT NULL,
+  `unit_cost` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `value_impact` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `notes` VARCHAR(500) DEFAULT NULL,
+  `status` ENUM('Pending', 'Approved', 'Rejected') NOT NULL DEFAULT 'Pending',
+  `requested_by_role` ENUM('admin', 'pharmacist') NOT NULL DEFAULT 'admin',
+  `requested_by_id` INT NOT NULL DEFAULT 1,
+  `requested_by_name` VARCHAR(100) NOT NULL DEFAULT '',
+  `approved_by` VARCHAR(100) DEFAULT NULL,
+  `approved_at` DATETIME DEFAULT NULL,
+  `session_id` INT DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`adj_id`),
+  KEY `idx_sa_med_status` (`med_id`, `status`),
+  KEY `idx_sa_created` (`created_at`),
+  CONSTRAINT `fk_sa_med` FOREIGN KEY (`med_id`) REFERENCES `meds` (`med_id`)
+    ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT `fk_sa_batch` FOREIGN KEY (`batch_id`) REFERENCES `med_batches` (`batch_id`)
+    ON DELETE SET NULL ON UPDATE CASCADE,
+  CONSTRAINT `fk_sa_loc` FOREIGN KEY (`location_id`) REFERENCES `locations` (`location_id`)
+    ON DELETE SET NULL ON UPDATE CASCADE,
+  CONSTRAINT `fk_sa_session` FOREIGN KEY (`session_id`) REFERENCES `stocktake_sessions` (`session_id`)
+    ON DELETE SET NULL ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `stocktake_items` (
+  `item_id` INT NOT NULL AUTO_INCREMENT,
+  `session_id` INT NOT NULL,
+  `med_id` INT NOT NULL,
+  `batch_id` INT DEFAULT NULL,
+  `batch_no` VARCHAR(60) DEFAULT NULL,
+  `location_rack` VARCHAR(60) NOT NULL DEFAULT '',
+  `system_qty` INT NOT NULL DEFAULT 0,
+  `counted_qty` INT DEFAULT NULL,
+  `variance_qty` INT NOT NULL DEFAULT 0,
+  `unit_cost` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `value_impact` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `adj_id` INT DEFAULT NULL,
+  PRIMARY KEY (`item_id`),
+  KEY `idx_sti_sess_rack` (`session_id`, `location_rack`),
+  CONSTRAINT `fk_stki_session` FOREIGN KEY (`session_id`) REFERENCES `stocktake_sessions` (`session_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_stki_med` FOREIGN KEY (`med_id`) REFERENCES `meds` (`med_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_stki_batch` FOREIGN KEY (`batch_id`) REFERENCES `med_batches` (`batch_id`)
+    ON DELETE SET NULL ON UPDATE CASCADE,
+  CONSTRAINT `fk_stki_adj` FOREIGN KEY (`adj_id`) REFERENCES `stock_adjustments` (`adj_id`)
+    ON DELETE SET NULL ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- ============================================================================
 -- Triggers
 -- ============================================================================
@@ -1012,3 +1156,17 @@ INSERT INTO `controlled_register` (`entry_date`, `sale_id`, `med_id`, `drug_sche
 
 INSERT INTO `notifications` (`user_role`, `user_id`, `type`, `title`, `message`, `link`, `dedupe_key`, `alert_date`, `is_read`) VALUES
 ('all', NULL, 'system', 'Notification Center Active', 'Configure in-app and daily email alert preferences from Notification Preferences or schedule cron/daily_alerts.php.', 'notification-preferences.php', 'welcome:v250', DATE_SUB(CURDATE(), INTERVAL 1 DAY), 0);
+
+INSERT INTO `locations` (`location_id`, `name`, `code`, `location_type`, `description`, `is_default`) VALUES
+(1, 'Main Counter', 'MAIN', 'Counter', 'Primary front-counter dispensing shelves', 1),
+(2, 'Back Store', 'BACK', 'BackStore', 'Reserve carton and bulk backroom stock', 0),
+(3, 'Cold Storage', 'COLD', 'ColdStorage', '2°C–8°C medical refrigerator for cold-chain stock', 0),
+(4, 'Branch Store', 'BRANCH', 'Branch', 'Secondary dispensing branch location', 0);
+
+INSERT INTO `batch_location_stock` (`batch_id`, `location_id`, `qty`)
+SELECT b.batch_id,
+       CASE WHEN m.storage_category = 'Cold Chain' THEN 3 ELSE 1 END,
+       b.batch_qty
+FROM `med_batches` b
+INNER JOIN `meds` m ON m.med_id = b.med_id
+WHERE b.batch_qty > 0;
