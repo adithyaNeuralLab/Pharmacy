@@ -16,6 +16,7 @@ $form = [
     'age' => '',
     'sex' => '',
     'date_of_birth' => '',
+    'anniversary_date' => '',
     'blood_group' => '',
     'known_allergies' => '',
     'chronic_conditions' => '',
@@ -34,6 +35,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
         $id = (int)$form['cid'];
         $age = (int)$form['age'];
         $dobParam = $form['date_of_birth'] !== '' ? $form['date_of_birth'] : null;
+        $annivParam = $form['anniversary_date'] !== '' ? $form['anniversary_date'] : null;
         $allergiesParam = $form['known_allergies'] !== '' ? $form['known_allergies'] : null;
         $chronicParam = $form['chronic_conditions'] !== '' ? $form['chronic_conditions'] : null;
 
@@ -41,22 +43,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add'])) {
             $error = 'Please fill in all required customer fields with valid values.';
         } elseif ($dobParam !== null && !valid_iso_date($dobParam)) {
             $error = 'Please enter a valid Date of Birth (YYYY-MM-DD).';
+        } elseif ($annivParam !== null && !valid_iso_date($annivParam)) {
+            $error = 'Please enter a valid Anniversary Date (YYYY-MM-DD).';
         } elseif ($form['blood_group'] !== '' && !in_array($form['blood_group'], allowed_blood_groups(), true)) {
             $error = 'Invalid blood group selected.';
         } else {
             $genderVal = $form['sex'];
             $stmt = $conn->prepare(
-                'INSERT INTO customer (c_id, c_fname, c_lname, c_age, c_sex, date_of_birth, gender, blood_group, known_allergies, chronic_conditions, emergency_contact, c_phno, c_mail)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                'INSERT INTO customer (c_id, c_fname, c_lname, c_age, c_sex, date_of_birth, anniversary_date, gender, blood_group, known_allergies, chronic_conditions, emergency_contact, c_phno, c_mail)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
             );
             $stmt->bind_param(
-                'ississsssssss',
+                'ississssssssss',
                 $id,
                 $form['cfname'],
                 $form['clname'],
                 $age,
                 $form['sex'],
                 $dobParam,
+                $annivParam,
                 $genderVal,
                 $form['blood_group'],
                 $allergiesParam,
@@ -126,6 +131,11 @@ render_page_start('Add New Customer', 'pharmacist', $ename, 'Register a customer
       <div class="form-field">
         <label for="date_of_birth">Date of Birth</label>
         <input type="date" id="date_of_birth" name="date_of_birth" value="<?= e($form['date_of_birth']) ?>">
+      </div>
+
+      <div class="form-field">
+        <label for="anniversary_date">Anniversary Date</label>
+        <input type="date" id="anniversary_date" name="anniversary_date" value="<?= e($form['anniversary_date']) ?>">
       </div>
 
       <div class="form-field">

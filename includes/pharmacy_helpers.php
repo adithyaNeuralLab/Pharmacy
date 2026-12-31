@@ -1019,7 +1019,195 @@ function ensure_supplier_finance_schema(mysqli $conn): void
 }
 
 /**
- * Run all idempotent v2.1 - v2.9 schema checks in one call.
+ * Ensure Customer CRM v2.10 schema exists (idempotent migration for existing installs):
+ * - family_groups table & customer.anniversary_date / credit_limit / credit_due_days / family_id
+ * - sales promo & credit_due_date columns
+ * - loyalty_transactions expiry & remaining_points columns + 'Expire' enum value
+ * - customer_credit_entries (Khata), chronic_refills, promotions, promotion_redemptions, invoice_share_tokens
+ */
+function ensure_customer_crm_schema(mysqli $conn): void
+{
+    if (!empty($_SESSION['schema_customer_crm_ok'])) {
+        return;
+    }
+
+    try {
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `family_groups` (
+              `family_id` INT NOT NULL AUTO_INCREMENT,
+              `family_name` VARCHAR(120) NOT NULL,
+              `head_c_id` INT DEFAULT NULL,
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`family_id`),
+              KEY `idx_fg_head` (`head_c_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $custCols = [
+            'anniversary_date' => 'ALTER TABLE `customer` ADD COLUMN `anniversary_date` DATE DEFAULT NULL AFTER `date_of_birth`',
+            'credit_limit' => 'ALTER TABLE `customer` ADD COLUMN `credit_limit` DECIMAL(12,2) NOT NULL DEFAULT 0.00 AFTER `loyalty_points`',
+            'credit_due_days' => 'ALTER TABLE `customer` ADD COLUMN `credit_due_days` INT NOT NULL DEFAULT 30 AFTER `credit_limit`',
+            'family_id' => 'ALTER TABLE `customer` ADD COLUMN `family_id` INT DEFAULT NULL AFTER `credit_due_days`',
+        ];
+        foreach ($custCols as $col => $ddl) {
+            $chk = $conn->query("SHOW COLUMNS FROM `customer` LIKE '" . $conn->real_escape_string($col) . "'");
+            if (!$chk || $chk->num_rows === 0) {
+                $conn->query($ddl);
+            }
+        }
+
+        $saleCols = [
+            'promo_id' => 'ALTER TABLE `sales` ADD COLUMN `promo_id` INT DEFAULT NULL AFTER `bill_discount_amt`',
+            'promo_code' => 'ALTER TABLE `sales` ADD COLUMN `promo_code` VARCHAR(40) DEFAULT NULL AFTER `promo_id`',
+            'promo_discount_amt' => 'ALTER TABLE `sales` ADD COLUMN `promo_discount_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00 AFTER `promo_code`',
+            'promo_summary' => 'ALTER TABLE `sales` ADD COLUMN `promo_summary` VARCHAR(255) DEFAULT NULL AFTER `promo_discount_amt`',
+            'credit_due_date' => 'ALTER TABLE `sales` ADD COLUMN `credit_due_date` DATE DEFAULT NULL AFTER `promo_summary`',
+        ];
+        foreach ($saleCols as $col => $ddl) {
+            $chk = $conn->query("SHOW COLUMNS FROM `sales` LIKE '" . $conn->real_escape_string($col) . "'");
+            if (!$chk || $chk->num_rows === 0) {
+                $conn->query($ddl);
+            }
+        }
+
+        $loyType = $conn->query("SHOW COLUMNS FROM `loyalty_transactions` LIKE 'tx_type'");
+        if ($loyType && $row = $loyType->fetch_assoc()) {
+            if (strpos((string)($row['Type'] ?? ''), 'Expire') === false) {
+                $conn->query("ALTER TABLE `loyalty_transactions` MODIFY COLUMN `tx_type` ENUM('Earn','Redeem','Adjust','Expire') NOT NULL");
+            }
+        }
+        $loyCols = [
+            'remaining_points' => 'ALTER TABLE `loyalty_transactions` ADD COLUMN `remaining_points` INT NOT NULL DEFAULT 0 AFTER `points`',
+            'expires_at' => 'ALTER TABLE `loyalty_transactions` ADD COLUMN `expires_at` DATE DEFAULT NULL AFTER `remaining_points`',
+            'is_expired' => 'ALTER TABLE `loyalty_transactions` ADD COLUMN `is_expired` TINYINT(1) NOT NULL DEFAULT 0 AFTER `expires_at`',
+        ];
+        $addedLoyExpiry = false;
+        foreach ($loyCols as $col => $ddl) {
+            $chk = $conn->query("SHOW COLUMNS FROM `loyalty_transactions` LIKE '" . $conn->real_escape_string($col) . "'");
+            if (!$chk || $chk->num_rows === 0) {
+                $conn->query($ddl);
+                $addedLoyExpiry = true;
+            }
+        }
+        if ($addedLoyExpiry) {
+            $conn->query(
+                "UPDATE `loyalty_transactions`
+                 SET `remaining_points` = GREATEST(0, `points`),
+                     `expires_at` = DATE_ADD(DATE(`created_at`), INTERVAL 12 MONTH)
+                 WHERE `tx_type` IN ('Earn', 'Adjust') AND `points` > 0 AND `expires_at` IS NULL"
+            );
+        }
+
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `customer_credit_entries` (
+              `entry_id` INT NOT NULL AUTO_INCREMENT,
+              `c_id` INT NOT NULL,
+              `sale_id` INT DEFAULT NULL,
+              `entry_type` ENUM('Charge', 'Payment', 'Adjustment') NOT NULL DEFAULT 'Charge',
+              `amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+              `payment_mode` ENUM('Credit', 'Cash', 'UPI', 'Card', 'Bank', 'Cheque') NOT NULL DEFAULT 'Credit',
+              `reference_no` VARCHAR(100) DEFAULT NULL,
+              `due_date` DATE DEFAULT NULL,
+              `paid_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+              `status` ENUM('Unpaid', 'Partial', 'Paid', 'Settled') NOT NULL DEFAULT 'Unpaid',
+              `notes` VARCHAR(255) DEFAULT NULL,
+              `created_by` VARCHAR(100) NOT NULL DEFAULT '',
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`entry_id`),
+              KEY `idx_cce_cust_date` (`c_id`, `created_at`),
+              KEY `idx_cce_overdue` (`entry_type`, `status`, `due_date`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `chronic_refills` (
+              `refill_id` INT NOT NULL AUTO_INCREMENT,
+              `c_id` INT NOT NULL,
+              `sale_id` INT DEFAULT NULL,
+              `med_id` INT NOT NULL,
+              `med_name` VARCHAR(120) NOT NULL,
+              `qty` INT NOT NULL DEFAULT 1,
+              `interval_days` INT NOT NULL DEFAULT 30,
+              `last_filled_date` DATE NOT NULL,
+              `next_due_date` DATE NOT NULL,
+              `last_reminded_at` DATETIME DEFAULT NULL,
+              `status` ENUM('Active', 'Paused', 'Completed') NOT NULL DEFAULT 'Active',
+              `notes` VARCHAR(255) DEFAULT NULL,
+              `created_by` VARCHAR(100) NOT NULL DEFAULT '',
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`refill_id`),
+              KEY `idx_cref_due` (`status`, `next_due_date`),
+              KEY `idx_cref_cust` (`c_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `promotions` (
+              `promo_id` INT NOT NULL AUTO_INCREMENT,
+              `code` VARCHAR(40) NOT NULL,
+              `name` VARCHAR(120) NOT NULL,
+              `promo_type` ENUM('percent', 'flat', 'bogo', 'free_item') NOT NULL DEFAULT 'percent',
+              `discount_value` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+              `min_cart_value` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+              `scope_type` ENUM('all', 'category', 'medicine') NOT NULL DEFAULT 'all',
+              `scope_value` VARCHAR(100) NOT NULL DEFAULT '',
+              `free_med_id` INT DEFAULT NULL,
+              `free_qty` INT NOT NULL DEFAULT 1,
+              `valid_from` DATE NOT NULL,
+              `valid_to` DATE NOT NULL,
+              `max_uses` INT DEFAULT NULL,
+              `per_customer_limit` INT NOT NULL DEFAULT 1,
+              `used_count` INT NOT NULL DEFAULT 0,
+              `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+              `target_customer_id` INT DEFAULT NULL,
+              `occasion_type` ENUM('general', 'birthday', 'anniversary') NOT NULL DEFAULT 'general',
+              `created_by` VARCHAR(100) NOT NULL DEFAULT 'admin',
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`promo_id`),
+              UNIQUE KEY `uq_promo_code` (`code`),
+              KEY `idx_promo_active_dates` (`is_active`, `valid_from`, `valid_to`),
+              KEY `idx_promo_target_cust` (`target_customer_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `promotion_redemptions` (
+              `redemption_id` INT NOT NULL AUTO_INCREMENT,
+              `promo_id` INT NOT NULL,
+              `sale_id` INT NOT NULL,
+              `c_id` INT NOT NULL,
+              `discount_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+              `free_item_note` VARCHAR(255) DEFAULT NULL,
+              `redeemed_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`redemption_id`),
+              KEY `idx_pr_promo_cust` (`promo_id`, `c_id`),
+              KEY `idx_pr_sale` (`sale_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $conn->query(
+            "CREATE TABLE IF NOT EXISTS `invoice_share_tokens` (
+              `token_id` INT NOT NULL AUTO_INCREMENT,
+              `sale_id` INT NOT NULL,
+              `token` CHAR(32) NOT NULL,
+              `expires_at` DATETIME NOT NULL,
+              `created_by` VARCHAR(100) NOT NULL DEFAULT '',
+              `view_count` INT NOT NULL DEFAULT 0,
+              `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (`token_id`),
+              UNIQUE KEY `uq_ist_token` (`token`),
+              KEY `idx_ist_sale_exp` (`sale_id`, `expires_at`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        );
+
+        $_SESSION['schema_customer_crm_ok'] = true;
+    } catch (Throwable $e) {
+        // Ignore if permissions prohibit DDL.
+    }
+}
+
+/**
+ * Run all idempotent v2.1 - v2.10 schema checks in one call.
  */
 function ensure_pharmacy_upgrade_schema(mysqli $conn): void
 {
@@ -1033,6 +1221,7 @@ function ensure_pharmacy_upgrade_schema(mysqli $conn): void
     ensure_substitutes_and_clinical_meds_schema($conn);
     ensure_stock_control_schema($conn);
     ensure_supplier_finance_schema($conn);
+    ensure_customer_crm_schema($conn);
 }
 
 /**
@@ -2201,7 +2390,8 @@ function calculate_invoice_totals(
     array $items,
     string $billDiscountType = 'none',
     float $billDiscountValue = 0.0,
-    float $loyaltyDiscount = 0.0
+    float $loyaltyDiscount = 0.0,
+    float $promoDiscountAmt = 0.0
 ): array {
     $subtotal = 0.0;
     foreach ($items as $it) {
@@ -2224,7 +2414,9 @@ function calculate_invoice_totals(
         $billDiscountAmt = 0.0;
     }
 
-    $ratio = $subtotal > 0.0 ? (($subtotal - $billDiscountAmt) / $subtotal) : 1.0;
+    $promoDiscountAmt = min(max(0.0, round($promoDiscountAmt, 2, PHP_ROUND_HALF_UP)), max(0.0, round($subtotal - $billDiscountAmt, 2, PHP_ROUND_HALF_UP)));
+    $totalCommercialDisc = min($subtotal, round($billDiscountAmt + $promoDiscountAmt, 2, PHP_ROUND_HALF_UP));
+    $ratio = $subtotal > 0.0 ? (($subtotal - $totalCommercialDisc) / $subtotal) : 1.0;
 
     $totalTaxable = 0.0;
     $totalCgst = 0.0;
@@ -2270,7 +2462,7 @@ function calculate_invoice_totals(
 
     ksort($rateSummary, SORT_NUMERIC);
 
-    $afterBillDisc = max(0.0, round($subtotal - $billDiscountAmt, 2, PHP_ROUND_HALF_UP));
+    $afterBillDisc = max(0.0, round($subtotal - $totalCommercialDisc, 2, PHP_ROUND_HALF_UP));
     $loyaltyDiscount = min(max(0.0, round($loyaltyDiscount, 2, PHP_ROUND_HALF_UP)), $afterBillDisc);
     $netBeforeRound = max(0.0, round($afterBillDisc - $loyaltyDiscount, 2, PHP_ROUND_HALF_UP));
     $grandTotal = round($netBeforeRound, 0, PHP_ROUND_HALF_UP);
@@ -2281,6 +2473,7 @@ function calculate_invoice_totals(
         'bill_discount_type' => $billDiscountType,
         'bill_discount_value' => $billDiscountValue,
         'bill_discount_amt' => $billDiscountAmt,
+        'promo_discount_amt' => $promoDiscountAmt,
         'loyalty_discount' => $loyaltyDiscount,
         'taxable_amt' => $totalTaxable,
         'cgst_amt' => $totalCgst,
@@ -2642,17 +2835,36 @@ function check_drug_interactions(mysqli $conn, array $medIds): array
 }
 
 /**
- * Loyalty tier badge helper.
+ * Loyalty tier badge & earn-multiplier helper:
+ * - Bronze (< 150 pts): 1.0x
+ * - Silver (150–499 pts): 1.25x
+ * - Gold (500+ pts): 1.5x
  */
 function loyalty_tier(int $points): array
 {
     if ($points >= 500) {
-        return ['label' => 'Gold', 'class' => 'badge-warning'];
+        return ['label' => 'Gold', 'class' => 'badge-warning', 'multiplier' => 1.5];
     }
     if ($points >= 150) {
-        return ['label' => 'Silver', 'class' => 'badge-info'];
+        return ['label' => 'Silver', 'class' => 'badge-info', 'multiplier' => 1.25];
     }
-    return ['label' => 'Bronze', 'class' => 'badge-neutral'];
+    return ['label' => 'Bronze', 'class' => 'badge-neutral', 'multiplier' => 1.0];
+}
+
+/**
+ * Compute earned loyalty points for a finalized spend using tier multiplier.
+ * Base rate = 1 pt per ₹10 spent * multiplier (Bronze 1x, Silver 1.25x, Gold 1.5x).
+ */
+function calculate_loyalty_earn_points(float $netTotal, int $tierPoints): array
+{
+    $tier = loyalty_tier($tierPoints);
+    $mult = (float)$tier['multiplier'];
+    $earned = $netTotal > 0 ? (int)floor(($netTotal / 10.0) * $mult + 0.00001) : 0;
+    return [
+        'points' => max(0, $earned),
+        'tier_label' => (string)$tier['label'],
+        'multiplier' => $mult,
+    ];
 }
 
 /**

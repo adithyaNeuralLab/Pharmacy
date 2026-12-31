@@ -3,6 +3,7 @@ require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
 require_once __DIR__ . '/includes/pharmacy_helpers.php';
+require_once __DIR__ . '/includes/customer_helpers.php';
 require_once __DIR__ . '/includes/pos_invoice.php';
 
 require_pharmacist();
@@ -23,7 +24,25 @@ if ($sid <= 0) {
 }
 
 $checkoutError = '';
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['custadd']) && $sid > 0) {
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['generate_share_token']) && $sid > 0) {
+    if (!verify_csrf()) {
+        $checkoutError = 'Security check failed. Please refresh and try again.';
+    } else {
+        $stmtChk = $conn->prepare("SELECT sale_id FROM sales WHERE sale_id = ? AND e_id = ? AND status = 'Finalized' LIMIT 1");
+        $stmtChk->bind_param('ii', $sid, $eid);
+        $stmtChk->execute();
+        $okFin = (bool)$stmtChk->get_result()->fetch_assoc();
+        $stmtChk->close();
+        if ($okFin) {
+            $hrs = max(1, min(24 * 90, (int)($_POST['share_expiry_hours'] ?? 168)));
+            $tok = generate_invoice_share_token($conn, $sid, $ename, $hrs);
+            audit_log('invoice_share_token_create', 'sale', (string)$sid, null, ['expires_at' => $tok['expires_at']], $conn);
+            $conn->close();
+            redirect_with_flash('pharm-pos2.php?sid=' . $sid, 'success', 'Shareable receipt link generated (expires ' . $tok['expires_at'] . ').');
+        }
+        $checkoutError = 'Only finalized invoices in your counter workspace can be shared publicly.';
+    }
+} elseif ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['custadd']) && $sid > 0) {
     if (!verify_csrf()) {
         $checkoutError = 'Security check failed. Please refresh and try again.';
     } else {
@@ -55,7 +74,8 @@ if ($sid > 0) {
         "SELECT s.sale_id, s.c_id, s.rx_id, s.status,
                 CONCAT(c.c_fname, ' ', c.c_lname) AS customer_name, c.c_age, c.c_phno, c.loyalty_points,
                 s.s_date, s.s_time, s.subtotal_amt, s.bill_discount_type, s.bill_discount_value,
-                s.bill_discount_amt, s.taxable_amt, s.cgst_amt, s.sgst_amt, s.round_off,
+                s.bill_discount_amt, s.promo_id, s.promo_code, s.promo_discount_amt, s.promo_summary, s.credit_due_date,
+                s.taxable_amt, s.cgst_amt, s.sgst_amt, s.round_off,
                 s.total_amt, s.discount_amt, s.points_redeemed, s.points_earned,
                 CONCAT(e.e_fname, ' ', e.e_lname) AS emp_name,
                 rx.status AS rx_status, rx.doctor_name AS rx_doctor_name, rx.doctor_reg_no AS rx_doctor_reg_no
@@ -149,6 +169,10 @@ render_page_start('Sales Invoice', 'pharmacist', $ename, $saleInfo ? ('GST Tax I
       'verified_rx_list' => $verifiedRxForCust,
       'controlled_entries' => $controlledEntries,
       'allergy_conflicts' => $allergyConflicts,
+      'is_admin' => false,
+      'loyalty_ctx' => get_customer_loyalty_context($conn, (int)$saleInfo['c_id']),
+      'credit_summary' => get_customer_credit_summary($conn, (int)$saleInfo['c_id']),
+      'share_token' => get_latest_valid_share_token($conn, (int)$saleInfo['sale_id']),
   ]);
   ?>
 <?php endif; ?>

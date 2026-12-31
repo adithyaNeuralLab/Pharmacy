@@ -63,6 +63,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $sex = trim((string)($_POST['sex'] ?? ($_POST['gender'] ?? '')));
         $dob = trim((string)($_POST['date_of_birth'] ?? ''));
         $dobParam = $dob !== '' ? $dob : null;
+        $anniv = trim((string)($_POST['anniversary_date'] ?? ''));
+        $annivParam = $anniv !== '' ? $anniv : null;
+        $creditLimit = max(0.0, round((float)($_POST['credit_limit'] ?? 0), 2));
+        $creditDueDays = max(1, min(365, (int)($_POST['credit_due_days'] ?? 30)));
         $bloodGroup = trim((string)($_POST['blood_group'] ?? ''));
         $knownAllergies = trim((string)($_POST['known_allergies'] ?? ''));
         $knownAllergiesParam = $knownAllergies !== '' ? $knownAllergies : null;
@@ -76,22 +80,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $error = 'Please fill in all required customer fields.';
         } elseif ($dobParam !== null && !valid_iso_date($dobParam)) {
             $error = 'Please enter a valid Date of Birth (YYYY-MM-DD).';
+        } elseif ($annivParam !== null && !valid_iso_date($annivParam)) {
+            $error = 'Please enter a valid Anniversary Date (YYYY-MM-DD).';
         } elseif ($bloodGroup !== '' && !in_array($bloodGroup, allowed_blood_groups(), true)) {
             $error = 'Invalid blood group selected.';
         } else {
             $stmt = $conn->prepare(
                 'UPDATE customer
-                 SET c_fname = ?, c_lname = ?, c_age = ?, c_sex = ?, date_of_birth = ?, gender = ?, blood_group = ?,
-                     known_allergies = ?, chronic_conditions = ?, emergency_contact = ?, c_phno = ?, c_mail = ?
+                 SET c_fname = ?, c_lname = ?, c_age = ?, c_sex = ?, date_of_birth = ?, anniversary_date = ?, gender = ?, blood_group = ?,
+                     known_allergies = ?, chronic_conditions = ?, emergency_contact = ?, c_phno = ?, c_mail = ?,
+                     credit_limit = ?, credit_due_days = ?
                  WHERE c_id = ?'
             );
             $stmt->bind_param(
-                'ssisssssssssi',
+                'ssissssssssssdii',
                 $fname,
                 $lname,
                 $age,
                 $sex,
                 $dobParam,
+                $annivParam,
                 $sex,
                 $bloodGroup,
                 $knownAllergiesParam,
@@ -99,6 +107,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $emergency,
                 $phno,
                 $mail,
+                $creditLimit,
+                $creditDueDays,
                 $id
             );
             if ($stmt->execute()) {
@@ -120,8 +130,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 $stmt = $conn->prepare(
-    'SELECT c_id, c_fname, c_lname, c_age, c_sex, date_of_birth, gender, blood_group,
-            known_allergies, chronic_conditions, emergency_contact, c_phno, c_mail
+    'SELECT c_id, c_fname, c_lname, c_age, c_sex, date_of_birth, anniversary_date, gender, blood_group,
+            known_allergies, chronic_conditions, emergency_contact, c_phno, c_mail, credit_limit, credit_due_days
      FROM customer WHERE c_id = ? LIMIT 1'
 );
 $stmt->bind_param('i', $id);
@@ -174,6 +184,21 @@ render_page_start('Update Customer', 'admin', (string)$_SESSION['user'], 'Edit c
         <div class="form-field">
           <label for="date_of_birth">Date of Birth</label>
           <input type="date" id="date_of_birth" name="date_of_birth" value="<?= e($_POST['date_of_birth'] ?? ($cust['date_of_birth'] ?? '')) ?>">
+        </div>
+
+        <div class="form-field">
+          <label for="anniversary_date">Anniversary Date</label>
+          <input type="date" id="anniversary_date" name="anniversary_date" value="<?= e($_POST['anniversary_date'] ?? ($cust['anniversary_date'] ?? '')) ?>">
+        </div>
+
+        <div class="form-field">
+          <label for="credit_limit">Credit Limit / Khata (<?= e(get_currency_symbol()) ?>)</label>
+          <input type="number" id="credit_limit" name="credit_limit" step="0.01" min="0" value="<?= e($_POST['credit_limit'] ?? number_format((float)($cust['credit_limit'] ?? 0), 2, '.', '')) ?>">
+        </div>
+
+        <div class="form-field">
+          <label for="credit_due_days">Credit Due Days</label>
+          <input type="number" id="credit_due_days" name="credit_due_days" min="1" max="365" value="<?= e($_POST['credit_due_days'] ?? (string)($cust['credit_due_days'] ?? 30)) ?>">
         </div>
 
         <div class="form-field">

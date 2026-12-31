@@ -169,6 +169,24 @@ function nav_sections_for_role(string $role): array
                         'matches' => ['customer-view.php', 'customer-add.php', 'customer-update.php'],
                     ],
                     [
+                        'label' => 'Customer Khata',
+                        'href' => 'customer-khata.php',
+                        'icon' => 'receipt',
+                        'matches' => ['customer-khata.php'],
+                    ],
+                    [
+                        'label' => 'Chronic Refills',
+                        'href' => 'refills.php',
+                        'icon' => 'repeat',
+                        'matches' => ['refills.php'],
+                    ],
+                    [
+                        'label' => 'Coupons & Promos',
+                        'href' => 'promotions.php',
+                        'icon' => 'percent',
+                        'matches' => ['promotions.php'],
+                    ],
+                    [
                         'label' => 'Patient History',
                         'href' => 'patient-history.php',
                         'icon' => 'history',
@@ -365,6 +383,18 @@ function nav_sections_for_role(string $role): array
                     'href' => 'pharm-customer-view.php',
                     'icon' => 'user-check',
                     'matches' => ['pharm-customer-view.php', 'pharm-customer.php'],
+                ],
+                [
+                    'label' => 'Customer Khata',
+                    'href' => 'customer-khata.php',
+                    'icon' => 'receipt',
+                    'matches' => ['customer-khata.php'],
+                ],
+                [
+                    'label' => 'Chronic Refills',
+                    'href' => 'refills.php',
+                    'icon' => 'repeat',
+                    'matches' => ['refills.php'],
                 ],
                 [
                     'label' => 'Patient History',

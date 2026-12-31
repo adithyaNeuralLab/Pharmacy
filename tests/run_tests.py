@@ -93,10 +93,11 @@ def run_static_checks(php_exe: str) -> None:
     assert "CREATE TABLE `notification_preferences`" in sql_text, "Missing notification_preferences table in pharmacy.sql"
     assert "CREATE TABLE `salts`" in sql_text and "CREATE TABLE `med_salts`" in sql_text, "Missing salts/med_salts tables in pharmacy.sql"
     assert "`storage_category`" in sql_text and "FULLTEXT KEY `ft_meds_search`" in sql_text, "Missing storage_category or FULLTEXT index in pharmacy.sql"
-    for tbl in ("stock_adjustments", "locations", "batch_location_stock", "stock_transfers", "stock_transfer_items", "stocktake_sessions", "stocktake_items", "grns", "grn_items", "purchase_invoices", "supplier_payments", "supplier_payment_allocations"):
+    for tbl in ("stock_adjustments", "locations", "batch_location_stock", "stock_transfers", "stock_transfer_items", "stocktake_sessions", "stocktake_items", "grns", "grn_items", "purchase_invoices", "supplier_payments", "supplier_payment_allocations", "family_groups", "customer_credit_entries", "chronic_refills", "promotions", "promotion_redemptions", "invoice_share_tokens"):
         assert f"CREATE TABLE `{tbl}`" in sql_text, f"Missing {tbl} table in pharmacy.sql"
     assert (ROOT / "includes" / "stock_helpers.php").is_file(), "Missing includes/stock_helpers.php"
     assert (ROOT / "includes" / "supplier_helpers.php").is_file(), "Missing includes/supplier_helpers.php"
+    assert (ROOT / "includes" / "customer_helpers.php").is_file(), "Missing includes/customer_helpers.php"
     assert "`blood_group`" in sql_text and "`known_allergies`" in sql_text and "`chronic_conditions`" in sql_text, "Missing clinical profile columns in pharmacy.sql"
     assert "`drug_schedule`" in sql_text and "'NDPS'" in sql_text, "Missing drug_schedule ENUM in pharmacy.sql"
     assert "`hsn_code`" in sql_text and "`gst_percent`" in sql_text and "`mrp`" in sql_text, "Missing GST/HSN/MRP columns in pharmacy.sql"
@@ -152,7 +153,7 @@ def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> No
         assert r.status_code == 403, f"Expected 403 for {blocked}, got {r.status_code}"
 
     # Unauthenticated JSON endpoints must return 401
-    for api_path in ["/notifications-api.php", "/search-api.php?q=Paracetamol", "/substitutes-api.php?med_id=101"]:
+    for api_path in ["/notifications-api.php", "/search-api.php?q=Paracetamol", "/substitutes-api.php?med_id=101", "/coupon-validate-api.php?sid=1&code=SAVE10"]:
         r_api_anon = anon.get(base_url + api_path, allow_redirects=False)
         assert r_api_anon.status_code == 401, f"Unauthenticated {api_path} returned {r_api_anon.status_code}"
 
@@ -177,6 +178,7 @@ def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> No
         "/notification-preferences.php", "/insights.php", "/pharm-performance.php", "/med-view.php?id=101",
         "/stock-adjust.php", "/stocktake.php", "/stock-ledger.php", "/stock-transfers.php", "/barcode-labels.php",
         "/grn.php", "/supplier-payments.php", "/supplier-ledger.php", "/purchase-price-history.php",
+        "/customer-khata.php", "/refills.php", "/promotions.php",
         "/stockreport.php", "/expiryreport.php",
     ]
     for path in protected:
@@ -592,7 +594,7 @@ def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> No
     assert "Pharmacist Dashboard" in r.text
 
     # Pharmacist blocked from Admin pages (including Settings, GST Report, Audit Log, Admin 2FA, Doctors, Doctor Sales Report, Insights, Stocktake & Supplier Finance)
-    for admin_only in ["/adminmainpage.php", "/employee-view.php", "/purchase-orders.php", "/salesreport.php", "/gstreport.php", "/settings.php", "/audit-log.php", "/security-2fa.php", "/pos1.php", "/inventory-add.php", "/doctor-view.php", "/doctor-add.php", "/doctor-update.php?id=1", "/doctor-report.php", "/insights.php", "/stocktake.php", "/grn.php", "/supplier-payments.php", "/supplier-ledger.php", "/purchase-price-history.php"]:
+    for admin_only in ["/adminmainpage.php", "/employee-view.php", "/purchase-orders.php", "/salesreport.php", "/gstreport.php", "/settings.php", "/audit-log.php", "/security-2fa.php", "/pos1.php", "/inventory-add.php", "/doctor-view.php", "/doctor-add.php", "/doctor-update.php?id=1", "/doctor-report.php", "/insights.php", "/stocktake.php", "/grn.php", "/supplier-payments.php", "/supplier-ledger.php", "/purchase-price-history.php", "/promotions.php"]:
         ra = ph.get(base_url + admin_only, allow_redirects=False)
         assert ra.status_code in (302, 303), f"Pharmacist accessed admin-only {admin_only}!"
 
@@ -1644,6 +1646,224 @@ def run_suite(base_url: str, db_conn_cmd: list[str], php_exe: str = "php") -> No
     # Supplier list displays objective star rating & payable summary
     r_sv = admin.get(base_url + "/supplier-view.php")
     assert r_sv.status_code == 200 and "/ 5.0" in r_sv.text and "supplier-ledger.php?sup_id=201" in r_sv.text
+
+    # ------------------------------------------------------------------
+    # 14. Customer CRM Extensions: Khata Credit Limit Enforcement & Override,
+    #     Chronic Refill Reminders (WhatsApp/SMS), Coupons & Promotions Rules,
+    #     Birthday/Anniversary Auto-Coupons, Family Pooled Loyalty & Multipliers,
+    #     12-Month Points Expiry & Expiring Public Receipt Tokens
+    # ------------------------------------------------------------------
+    print("[14/14] Testing Khata credit limits, refills, coupons, birthday offers, family loyalty, expiry & public receipts...")
+
+    # 1. Credit Limit Enforcement (Khata): set Customer 403 credit limit to ₹100
+    sql_scalar("UPDATE customer SET credit_limit = 100.00, credit_due_days = 15 WHERE c_id = 403")
+
+    # Pharmacist attempts ₹185 Credit sale for Customer 403 -> BLOCKED (cannot override!)
+    p_kh_ph = ph.get(base_url + "/pharm-pos1.php?new=1")
+    ph.post(base_url + "/pharm-pos1.php", data={"csrf_token": extract_csrf(p_kh_ph.text), "cid": "403", "custadd": "1"})
+    kh_ph_sid = sql_scalar("SELECT MAX(sale_id) FROM sales")
+    p_kh_ph = ph.get(base_url + f"/pharm-pos1.php?sid={kh_ph_sid}")
+    ph.post(base_url + f"/pharm-pos1.php?sid={kh_ph_sid}", data={
+        "csrf_token": extract_csrf(p_kh_ph.text), "sid": kh_ph_sid, "medid": "101", "med": "101", "mcqty": "10", "add": "1"
+    })
+    p_kh_ph2 = ph.get(base_url + f"/pharm-pos2.php?sid={kh_ph_sid}")
+    r_kh_ph_blk = ph.post(base_url + f"/pharm-pos2.php?sid={kh_ph_sid}", data={
+        "csrf_token": extract_csrf(p_kh_ph2.text),
+        "redeem_points": "0",
+        "payment_mode[]": ["Credit"],
+        "payment_amount[]": ["185.00"],
+        "payment_ref[]": ["KHATA-PH"],
+        "credit_override_confirmed": "1",
+        "credit_override_reason": "Pharmacist trying to override",
+        "custadd": "1",
+    })
+    assert "exceeds customer credit limit" in r_kh_ph_blk.text and "Only an Administrator" in r_kh_ph_blk.text
+    assert sql_scalar(f"SELECT status FROM sales WHERE sale_id = {kh_ph_sid}") == "Draft"
+
+    # Admin attempts ₹185 Credit sale WITHOUT override -> BLOCKED; WITH override + chronic refill -> SUCCEEDS & audit-logged!
+    p_kh_ad = admin.get(base_url + "/pos1.php?new=1")
+    admin.post(base_url + "/pos1.php", data={"csrf_token": extract_csrf(p_kh_ad.text), "cid": "403", "custadd": "1"})
+    kh_ad_sid = sql_scalar("SELECT MAX(sale_id) FROM sales")
+    p_kh_ad = admin.get(base_url + f"/pos1.php?sid={kh_ad_sid}")
+    admin.post(base_url + f"/pos1.php?sid={kh_ad_sid}", data={
+        "csrf_token": extract_csrf(p_kh_ad.text), "sid": kh_ad_sid, "medid": "101", "med": "101", "mcqty": "10", "add": "1"
+    })
+    p_kh_ad2 = admin.get(base_url + f"/pos2.php?sid={kh_ad_sid}")
+    r_kh_ad_blk = admin.post(base_url + f"/pos2.php?sid={kh_ad_sid}", data={
+        "csrf_token": extract_csrf(p_kh_ad2.text),
+        "redeem_points": "0",
+        "payment_mode[]": ["Credit"],
+        "payment_amount[]": ["185.00"],
+        "payment_ref[]": [""],
+        "custadd": "1",
+    })
+    assert "exceeds customer credit limit" in r_kh_ad_blk.text
+    assert sql_scalar(f"SELECT status FROM sales WHERE sale_id = {kh_ad_sid}") == "Draft"
+
+    r_kh_ad_ok = admin.post(base_url + f"/pos2.php?sid={kh_ad_sid}", data={
+        "csrf_token": extract_csrf(r_kh_ad_blk.text),
+        "redeem_points": "0",
+        "payment_mode[]": ["Credit"],
+        "payment_amount[]": ["185.00"],
+        "payment_ref[]": ["KHATA-OVR"],
+        "credit_override_confirmed": "1",
+        "credit_override_reason": "Trusted regular patient approved by owner",
+        "refill_enabled": "1",
+        "refill_interval_days": "30",
+        "refill_notes": "Monthly chronic refill",
+        "custadd": "1",
+    })
+    assert "finalized!" in r_kh_ad_ok.text
+    assert sql_scalar(f"SELECT status FROM sales WHERE sale_id = {kh_ad_sid}") == "Finalized"
+    assert int(sql_scalar(f"SELECT COUNT(*) FROM audit_log WHERE action = 'credit_limit_override' AND entity_id = '{kh_ad_sid}'")) == 1
+    assert sql_scalar(f"SELECT CONCAT(entry_type,'|',amount,'|',status) FROM customer_credit_entries WHERE sale_id = {kh_ad_sid} LIMIT 1") == "Charge|185.00|Unpaid"
+    assert int(sql_scalar(f"SELECT COUNT(*) FROM chronic_refills WHERE sale_id = {kh_ad_sid} AND interval_days = 30")) == 1
+
+    # Receive partial Khata payment (₹85.00) -> remaining due ₹100.00 & Charge becomes Partial
+    p_kh_pg = admin.get(base_url + "/customer-khata.php?cid=403")
+    assert p_kh_pg.status_code == 200 and "185.00" in p_kh_pg.text
+    r_kh_pay = admin.post(base_url + "/customer-khata.php?cid=403", data={
+        "csrf_token": extract_csrf(p_kh_pg.text),
+        "cid": "403",
+        "amount": "85.00",
+        "payment_mode": "UPI",
+        "reference_no": "UTR-KHATA-85",
+        "notes": "Part khata settlement",
+        "receive_khata_payment": "1",
+    })
+    assert "Remaining khata due:" in r_kh_pay.text and "100.00" in r_kh_pay.text
+    assert sql_scalar(f"SELECT CONCAT(paid_amt,'|',status) FROM customer_credit_entries WHERE sale_id = {kh_ad_sid} LIMIT 1") == "85.00|Partial"
+
+    # 2. Chronic Refills "Refills Due This Week" with WhatsApp & SMS deep links
+    r_ref = ph.get(base_url + "/refills.php?days=7")
+    assert r_ref.status_code == 200 and "Refills Due This Week" in r_ref.text and "https://wa.me/" in r_ref.text and "sms:" in r_ref.text
+
+    # 3. Coupons & Promotions rules (min cart, scope, per-customer limit, BOGO, free_item, invoice display)
+    p_pr = admin.get(base_url + "/promotions.php")
+    assert p_pr.status_code == 200
+    r_pr_new = admin.post(base_url + "/promotions.php", data={
+        "csrf_token": extract_csrf(p_pr.text),
+        "code": "ONCE20",
+        "name": "One-Time ₹20 Off Tablets (Min ₹50)",
+        "promo_type": "flat",
+        "discount_value": "20.00",
+        "min_cart_value": "50.00",
+        "scope_type": "category",
+        "scope_value": "Tablet",
+        "free_med_id": "0",
+        "free_qty": "1",
+        "valid_from": today_iso,
+        "valid_to": "2027-12-31",
+        "max_uses": "10",
+        "per_customer_limit": "1",
+        "create_promo": "1",
+    })
+    assert 'Promotion coupon "ONCE20" created' in r_pr_new.text
+
+    # Create draft sale for Customer 401 with 1x Med 101 (₹18.50 < ₹50 min cart) -> ONCE20 must fail min cart check!
+    p_cp = admin.get(base_url + "/pos1.php?new=1")
+    admin.post(base_url + "/pos1.php", data={"csrf_token": extract_csrf(p_cp.text), "cid": "401", "custadd": "1"})
+    cp_sid = sql_scalar("SELECT MAX(sale_id) FROM sales")
+    p_cp = admin.get(base_url + f"/pos1.php?sid={cp_sid}")
+    admin.post(base_url + f"/pos1.php?sid={cp_sid}", data={
+        "csrf_token": extract_csrf(p_cp.text), "sid": cp_sid, "medid": "101", "med": "101", "mcqty": "1", "add": "1"
+    })
+    r_cp_low = admin.get(base_url + f"/coupon-validate-api.php?sid={cp_sid}&code=ONCE20").json()
+    assert r_cp_low["ok"] is False and "minimum cart value" in r_cp_low["error"]
+
+    # Add 3 more Med 101 (total 4x ₹18.50 = ₹74.00) -> ONCE20 valid (-₹20.00 -> net ₹54.00)
+    p_cp = admin.get(base_url + f"/pos1.php?sid={cp_sid}")
+    admin.post(base_url + f"/pos1.php?sid={cp_sid}", data={
+        "csrf_token": extract_csrf(p_cp.text), "sid": cp_sid, "medid": "101", "med": "101", "mcqty": "3", "add": "1"
+    })
+    r_cp_ok_api = admin.get(base_url + f"/coupon-validate-api.php?sid={cp_sid}&code=ONCE20").json()
+    assert r_cp_ok_api["ok"] is True and abs(r_cp_ok_api["discount_amt"] - 20.0) < 0.01
+
+    p_cp2 = admin.get(base_url + f"/pos2.php?sid={cp_sid}")
+    r_cp_fin = admin.post(base_url + f"/pos2.php?sid={cp_sid}", data={
+        "csrf_token": extract_csrf(p_cp2.text),
+        "promo_code": "ONCE20",
+        "redeem_points": "0",
+        "payment_mode[]": ["Cash"],
+        "payment_amount[]": ["54.00"],
+        "payment_ref[]": [""],
+        "custadd": "1",
+    })
+    assert "finalized!" in r_cp_fin.text and "ONCE20" in r_cp_fin.text and "Applied Offer:" in r_cp_fin.text
+    assert sql_scalar(f"SELECT CONCAT(promo_code,'|',promo_discount_amt,'|',total_amt) FROM sales WHERE sale_id = {cp_sid}") == "ONCE20|20.00|54.00"
+
+    # Reusing ONCE20 for the same customer (per_customer_limit=1) MUST be rejected!
+    p_cp_rep = admin.get(base_url + "/pos1.php?new=1")
+    admin.post(base_url + "/pos1.php", data={"csrf_token": extract_csrf(p_cp_rep.text), "cid": "401", "custadd": "1"})
+    cp_sid2 = sql_scalar("SELECT MAX(sale_id) FROM sales")
+    p_cp_rep = admin.get(base_url + f"/pos1.php?sid={cp_sid2}")
+    admin.post(base_url + f"/pos1.php?sid={cp_sid2}", data={
+        "csrf_token": extract_csrf(p_cp_rep.text), "sid": cp_sid2, "medid": "101", "med": "101", "mcqty": "4", "add": "1"
+    })
+    r_cp_lim = admin.get(base_url + f"/coupon-validate-api.php?sid={cp_sid2}&code=ONCE20").json()
+    assert r_cp_lim["ok"] is False and "maximum allowed times" in r_cp_lim["error"]
+
+    # 4. Birthday Auto-Generated One-Time Coupon shown on dashboard & locked to target customer
+    today_mmdd = time.strftime("%m-%d")
+    today_yyyy = time.strftime("%Y")
+    sql_scalar(f"UPDATE customer SET date_of_birth = '1990-{today_mmdd}' WHERE c_id = 403")
+    r_dash_bday = admin.get(base_url + "/adminmainpage.php")
+    bday_code = f"BDAY-403-{today_yyyy}"
+    assert bday_code in r_dash_bday.text, f"Auto-generated birthday coupon {bday_code} not shown on dashboard!"
+    # Customer 401 cannot use Customer 403's personal birthday coupon
+    r_bday_other = admin.get(base_url + f"/coupon-validate-api.php?sid={cp_sid2}&code={bday_code}").json()
+    assert r_bday_other["ok"] is False and "assigned to another customer" in r_bday_other["error"]
+
+    # 5. Family Pooled Loyalty, Tier Earn Multipliers (1x / 1.25x / 1.5x) & 12-Month Points Expiry
+    crm_cli = (
+        "require 'config.php'; require 'includes/customer_helpers.php'; "
+        "if (calculate_loyalty_earn_points(200.0, 50)['points'] !== 20) exit(51); "
+        "if (calculate_loyalty_earn_points(200.0, 200)['points'] !== 25) exit(52); "
+        "if (calculate_loyalty_earn_points(200.0, 600)['points'] !== 30) exit(53); "
+        "$conn->query(\"INSERT INTO family_groups (family_name, head_c_id) VALUES ('Nair-Kulkarni Household', 401)\"); "
+        "$fid = (int)$conn->insert_id; "
+        "$conn->query(\"UPDATE customer SET family_id = $fid WHERE c_id IN (401, 402)\"); "
+        "$ctx = get_customer_loyalty_context($conn, 401, false); "
+        "$sumBoth = (int)$conn->query('SELECT SUM(loyalty_points) AS s FROM customer WHERE c_id IN (401,402)')->fetch_assoc()['s']; "
+        "if ($ctx['pooled_points'] !== $sumBoth || count($ctx['member_ids']) !== 2) exit(54); "
+        "$before403 = (int)$conn->query('SELECT loyalty_points FROM customer WHERE c_id = 403')->fetch_assoc()['loyalty_points']; "
+        "$conn->query('UPDATE customer SET loyalty_points = loyalty_points + 40 WHERE c_id = 403'); "
+        "$conn->query(\"INSERT INTO loyalty_transactions (c_id, tx_type, points, remaining_points, expires_at, is_expired, description) VALUES (403, 'Earn', 40, 40, DATE_SUB(CURDATE(), INTERVAL 5 DAY), 0, 'Old 12m lot')\"); "
+        "$expCnt = expire_old_loyalty_points($conn); "
+        "$after403 = (int)$conn->query('SELECT loyalty_points FROM customer WHERE c_id = 403')->fetch_assoc()['loyalty_points']; "
+        "if ($expCnt < 40 || $after403 !== $before403) exit(55); "
+        "echo 'CRM_LOYALTY_OK';"
+    )
+    res_crm = subprocess.run([php_exe, "-r", crm_cli], cwd=str(ROOT), capture_output=True, text=True)
+    assert res_crm.returncode == 0 and "CRM_LOYALTY_OK" in res_crm.stdout, f"CRM loyalty/expiry check failed: {res_crm.stdout} {res_crm.stderr}"
+
+    r_loy_pg = admin.get(base_url + "/loyalty.php")
+    assert r_loy_pg.status_code == 200 and "Points Expiring Soon" in r_loy_pg.text and "Nair-Kulkarni Household" in r_loy_pg.text
+
+    # 6. Public Shareable Invoice Receipt Token (32-char random, unguessable, cannot be reused after expiry)
+    p_sh = admin.get(base_url + f"/pos2.php?sid={cp_sid}")
+    r_sh_gen = admin.post(base_url + f"/pos2.php?sid={cp_sid}", data={
+        "csrf_token": extract_csrf(p_sh.text),
+        "share_expiry_hours": "24",
+        "generate_share_token": "1",
+    })
+    assert "Shareable receipt link generated" in r_sh_gen.text
+    share_tok = sql_scalar(f"SELECT token FROM invoice_share_tokens WHERE sale_id = {cp_sid} ORDER BY token_id DESC LIMIT 1")
+    assert re.fullmatch(r"[a-f0-9]{32}", share_tok), f"Expected 32-char hex token, got: {share_tok}"
+
+    # Unauthenticated access with valid token succeeds (200) & displays receipt without login
+    r_pub_ok = anon.get(base_url + f"/receipt-public.php?token={share_tok}")
+    assert r_pub_ok.status_code == 200 and f"TAX INVOICE #{cp_sid}" in r_pub_ok.text and "ONCE20" in r_pub_ok.text
+
+    # Guessed / invalid token returns 404 and leaks no invoice data
+    bad_tok = ("b" if share_tok[0] != "b" else "c") + share_tok[1:]
+    r_pub_bad = anon.get(base_url + f"/receipt-public.php?token={bad_tok}")
+    assert r_pub_bad.status_code == 404 and f"TAX INVOICE #{cp_sid}" not in r_pub_bad.text
+
+    # Expire the token -> returns 410 Gone and CANNOT be reused after expiry!
+    sql_scalar(f"UPDATE invoice_share_tokens SET expires_at = DATE_SUB(NOW(), INTERVAL 5 MINUTE) WHERE token = '{share_tok}'")
+    r_pub_exp = anon.get(base_url + f"/receipt-public.php?token={share_tok}")
+    assert r_pub_exp.status_code == 410 and "Receipt Link Expired" in r_pub_exp.text and f"TAX INVOICE #{cp_sid}" not in r_pub_exp.text
 
     print("ALL SECURITY & INTEGRATION TESTS PASSED!")
 

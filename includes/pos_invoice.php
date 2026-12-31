@@ -7,16 +7,21 @@
 require_once __DIR__ . '/auth.php';
 require_once __DIR__ . '/icons.php';
 require_once __DIR__ . '/pharmacy_helpers.php';
+require_once __DIR__ . '/customer_helpers.php';
 
 /**
- * Atomically finalize a Draft sale invoice with bill discount, loyalty redemption,
- * GST calculation via TOTAL_AMT, round-off, split payment validation, and immutability lock.
+ * Atomically finalize a Draft sale invoice with bill discount, coupon/promotion,
+ * family/shared loyalty redemption & tier multipliers, credit limit (Khata) checks,
+ * chronic refill scheduling, GST via TOTAL_AMT, round-off, split payment validation, and immutability lock.
  */
 function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, array $post): array
 {
     if ($sid <= 0) {
         return ['ok' => false, 'error' => 'Invalid invoice ID.'];
     }
+
+    // Expire any 12-month-old loyalty lots cleanly before locking the transaction
+    expire_old_loyalty_points($conn);
 
     $conn->begin_transaction();
     try {
@@ -53,9 +58,10 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
         }
 
         $stmtItems = $conn->prepare(
-            "SELECT si.med_id, si.sale_qty, si.tot_price, si.batch_no,
+            "SELECT si.med_id, si.sale_qty, si.tot_price, si.batch_no, si.unit_price,
                     COALESCE(si.gst_percent, m.gst_percent, 0) AS gst_percent,
-                    m.med_name, m.med_qty, COALESCE(m.composition, '') AS composition,
+                    m.med_name, m.med_qty, COALESCE(m.category, '') AS category,
+                    COALESCE(m.composition, '') AS composition,
                     COALESCE(m.drug_schedule, 'OTC') AS drug_schedule,
                     COALESCE(m.requires_rx, 0) AS requires_rx
              FROM sales_items si
@@ -166,35 +172,116 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
             $billDiscVal = 0.0;
         }
 
-        // First pass to know bill subtotal after bill discount for capping loyalty redemption
-        $preCalc = calculate_invoice_totals($items, $billDiscType, $billDiscVal, 0.0);
-        $afterBillDisc = max(0.0, round($preCalc['subtotal'] - $preCalc['bill_discount_amt'], 2, PHP_ROUND_HALF_UP));
+        // Optional Coupon / Promotion evaluation (locked FOR UPDATE)
+        $promoCodeInput = trim((string)($post['promo_code'] ?? ''));
+        $promoId = null;
+        $promoCodeApplied = null;
+        $promoDiscountAmt = 0.0;
+        $promoSummary = null;
+        $promoFreeNote = null;
+        if ($promoCodeInput !== '') {
+            $promoEval = evaluate_promotion_code($conn, $promoCodeInput, $cid, $items, true);
+            if (!$promoEval['ok']) {
+                throw new RuntimeException((string)$promoEval['error']);
+            }
+            $promoId = (int)$promoEval['promo']['promo_id'];
+            $promoCodeApplied = (string)$promoEval['promo']['code'];
+            $promoDiscountAmt = (float)$promoEval['discount_amt'];
+            $promoSummary = (string)$promoEval['summary'];
+            $promoFreeNote = $promoEval['free_item_note'];
+        }
 
-        $availPts = max(0, (int)$sRow['loyalty_points']);
+        // First pass to know bill subtotal after bill & coupon discounts for capping loyalty redemption
+        $preCalc = calculate_invoice_totals($items, $billDiscType, $billDiscVal, 0.0, $promoDiscountAmt);
+        $afterCommDisc = max(0.0, round($preCalc['subtotal'] - $preCalc['bill_discount_amt'] - $preCalc['promo_discount_amt'], 2, PHP_ROUND_HALF_UP));
+
+        // Family-pooled loyalty context & tier earn multiplier
+        $loyCtx = get_customer_loyalty_context($conn, $cid, false);
+        $availPts = max(0, (int)$loyCtx['pooled_points']);
         $requestedRedeem = max(0, (int)($post['redeem_points'] ?? 0));
-        $redeem = min($requestedRedeem, $availPts, (int)floor($afterBillDisc));
+        $redeem = min($requestedRedeem, $availPts, (int)floor($afterCommDisc));
         $loyaltyDiscountAmt = (float)$redeem;
 
-        $calc = calculate_invoice_totals($items, $billDiscType, $billDiscVal, $loyaltyDiscountAmt);
+        $calc = calculate_invoice_totals($items, $billDiscType, $billDiscVal, $loyaltyDiscountAmt, $promoDiscountAmt);
         $netTotal = $calc['grand_total'];
 
         // Strictly validate split payments sum == invoice grand total before persisting
         $payments = parse_and_validate_split_payments($post, $netTotal);
 
-        $earned = (int)floor($netTotal / 10);
+        // Credit ("Khata") limit enforcement — blocks sales beyond limit unless Admin overrides with reason
+        $creditSaleAmt = 0.0;
+        foreach ($payments as $p) {
+            if (($p['mode'] ?? '') === 'Credit') {
+                $creditSaleAmt = round($creditSaleAmt + (float)$p['amount'], 2);
+            }
+        }
+        $creditDueDate = null;
+        $creditOverrideLog = null;
+        if ($creditSaleAmt > 0.005) {
+            $creditSum = get_customer_credit_summary($conn, $cid, true);
+            $projectedDue = round($creditSum['current_due'] + $creditSaleAmt, 2);
+            $creditLimit = (float)$creditSum['credit_limit'];
+            $isAdminActor = ($restrictEmployeeId === null);
 
-        // Save discount, Rx link & loyalty inputs on Draft sale, then invoke TOTAL_AMT stored procedure
+            if ($projectedDue > ($creditLimit + 0.005)) {
+                if (!$isAdminActor) {
+                    throw new RuntimeException(
+                        'Checkout blocked: Credit sale (' . format_currency($creditSaleAmt) . ') exceeds customer credit limit (' . format_currency($creditLimit) . '; current due ' . format_currency($creditSum['current_due']) . '). Only an Administrator can override credit limits.'
+                    );
+                }
+                $ovConfirm = ((string)($post['credit_override_confirmed'] ?? '') === '1');
+                $ovReason = mb_substr(trim((string)($post['credit_override_reason'] ?? '')), 0, 500);
+                if (!$ovConfirm || mb_strlen($ovReason) < 5) {
+                    throw new RuntimeException(
+                        'Checkout blocked: Credit sale (' . format_currency($creditSaleAmt) . ') exceeds customer credit limit (' . format_currency($creditLimit) . '; current due ' . format_currency($creditSum['current_due']) . '). Confirm Admin override with a reason (min 5 characters) to proceed.'
+                    );
+                }
+                $creditOverrideLog = [
+                    'c_id' => $cid,
+                    'credit_limit' => $creditLimit,
+                    'previous_due' => $creditSum['current_due'],
+                    'new_credit_amt' => $creditSaleAmt,
+                    'projected_due' => $projectedDue,
+                    'override_reason' => $ovReason,
+                ];
+            }
+            $dueDays = max(1, (int)($creditSum['credit_due_days'] ?? 30));
+            $creditDueDate = date('Y-m-d', strtotime('+' . $dueDays . ' days'));
+        }
+
+        // Tier-based loyalty earn multiplier (Bronze 1x, Silver 1.25x, Gold 1.5x)
+        $earnInfo = calculate_loyalty_earn_points($netTotal, $availPts);
+        $earned = (int)$earnInfo['points'];
+
+        // Save discount, coupon, credit due date, Rx link & loyalty inputs on Draft sale, then invoke TOTAL_AMT
         $rxParamForSale = ($verifiedRxRow && $effectiveRxId > 0) ? $effectiveRxId : (!empty($sRow['rx_id']) ? (int)$sRow['rx_id'] : null);
         $updDraft = $conn->prepare(
             "UPDATE sales
-             SET bill_discount_type = ?, bill_discount_value = ?, discount_amt = ?, points_redeemed = ?, points_earned = ?, rx_id = ?
+             SET bill_discount_type = ?, bill_discount_value = ?,
+                 promo_id = ?, promo_code = ?, promo_discount_amt = ?, promo_summary = ?,
+                 credit_due_date = ?, discount_amt = ?, points_redeemed = ?, points_earned = ?, rx_id = ?
              WHERE sale_id = ? AND status <> 'Finalized'"
         );
-        $updDraft->bind_param('sddiiii', $billDiscType, $billDiscVal, $loyaltyDiscountAmt, $redeem, $earned, $rxParamForSale, $sid);
+        $promoDiscParam = (float)$calc['promo_discount_amt'];
+        $updDraft->bind_param(
+            'sdisdssdiiii',
+            $billDiscType,
+            $billDiscVal,
+            $promoId,
+            $promoCodeApplied,
+            $promoDiscParam,
+            $promoSummary,
+            $creditDueDate,
+            $loyaltyDiscountAmt,
+            $redeem,
+            $earned,
+            $rxParamForSale,
+            $sid
+        );
         $updDraft->execute();
         $updDraft->close();
 
-        // Stored procedure consistently calculates per-line GST, bill discount, loyalty discount, and round-off
+        // Stored procedure consistently calculates per-line GST, bill & promo discounts, loyalty discount, and round-off
         recalculate_sale_total($conn, $sid);
 
         // Verify stored procedure output and persist exact finalized header + lock status
@@ -218,13 +305,14 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
             }
             $updFallback = $conn->prepare(
                 "UPDATE sales
-                 SET subtotal_amt = ?, bill_discount_amt = ?, taxable_amt = ?, cgst_amt = ?, sgst_amt = ?, round_off = ?, total_amt = ?
+                 SET subtotal_amt = ?, bill_discount_amt = ?, promo_discount_amt = ?, taxable_amt = ?, cgst_amt = ?, sgst_amt = ?, round_off = ?, total_amt = ?
                  WHERE sale_id = ? AND status <> 'Finalized'"
             );
             $updFallback->bind_param(
-                'dddddddi',
+                'ddddddddi',
                 $calc['subtotal'],
                 $calc['bill_discount_amt'],
+                $calc['promo_discount_amt'],
                 $calc['taxable_amt'],
                 $calc['cgst_amt'],
                 $calc['sgst_amt'],
@@ -262,29 +350,39 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
             $insPay->close();
         }
 
-        // Loyalty points update + ledger
-        $cid = (int)$sRow['c_id'];
-        $netPtsDelta = $earned - $redeem;
-        if ($netPtsDelta !== 0) {
-            $updCust = $conn->prepare('UPDATE customer SET loyalty_points = GREATEST(0, loyalty_points + ?) WHERE c_id = ?');
-            $updCust->bind_param('ii', $netPtsDelta, $cid);
-            $updCust->execute();
-            $updCust->close();
+        // Record Promotion Redemption (if coupon applied)
+        if ($promoId !== null && $promoId > 0) {
+            record_promotion_redemption_tx($conn, $promoId, $sid, $cid, $calc['promo_discount_amt'], $promoFreeNote);
         }
+
+        // Record Customer Credit (Khata) Charge entry if paid with Credit mode
+        $actorLabel = (string)($_SESSION['user'] ?? 'system');
+        if ($creditSaleAmt > 0.005 && $creditDueDate !== null) {
+            record_customer_credit_charge_tx(
+                $conn,
+                $cid,
+                $sid,
+                $creditSaleAmt,
+                $creditDueDate,
+                $actorLabel,
+                $creditOverrideLog !== null ? ('Credit limit override: ' . $creditOverrideLog['override_reason']) : null
+            );
+        }
+
+        // Optional Chronic Refill Schedule ("Repeat every N days")
+        $refillsCreated = 0;
+        if ((string)($post['refill_enabled'] ?? '') === '1') {
+            $refillInterval = max(7, min(180, (int)($post['refill_interval_days'] ?? 30)));
+            $refillNotes = trim((string)($post['refill_notes'] ?? ''));
+            $refillsCreated = create_chronic_refill_schedules_tx($conn, $cid, $sid, $items, $refillInterval, $actorLabel, $refillNotes);
+        }
+
+        // Family-pooled FIFO Loyalty Redemption & 12-Month Expiring Tier-Multiplied Earn
         if ($redeem > 0) {
-            $negRedeem = -$redeem;
-            $descRed = 'Redeemed on Invoice #' . $sid;
-            $insRed = $conn->prepare("INSERT INTO loyalty_transactions (c_id, sale_id, tx_type, points, description) VALUES (?, ?, 'Redeem', ?, ?)");
-            $insRed->bind_param('iiis', $cid, $sid, $negRedeem, $descRed);
-            $insRed->execute();
-            $insRed->close();
+            redeem_loyalty_points_fifo_tx($conn, $cid, $sid, $redeem);
         }
         if ($earned > 0) {
-            $descEarn = 'Points earned on Invoice #' . $sid;
-            $insEarn = $conn->prepare("INSERT INTO loyalty_transactions (c_id, sale_id, tx_type, points, description) VALUES (?, ?, 'Earn', ?, ?)");
-            $insEarn->bind_param('iiis', $cid, $sid, $earned, $descEarn);
-            $insEarn->execute();
-            $insEarn->close();
+            earn_loyalty_points_tx($conn, $cid, $sid, $earned, $earnInfo['tier_label'], $earnInfo['multiplier']);
         }
 
         // Auto-write statutory controlled_register rows for every Schedule H1 / X / NDPS drug sold
@@ -345,6 +443,8 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
             'status' => 'Finalized',
             'subtotal' => $calc['subtotal'],
             'bill_discount_amt' => $calc['bill_discount_amt'],
+            'promo_code' => $promoCodeApplied,
+            'promo_discount_amt' => $calc['promo_discount_amt'],
             'loyalty_discount' => $calc['loyalty_discount'],
             'taxable_amt' => $calc['taxable_amt'],
             'cgst_amt' => $calc['cgst_amt'],
@@ -352,8 +452,13 @@ function process_pos_checkout(mysqli $conn, int $sid, ?int $restrictEmployeeId, 
             'round_off' => $calc['round_off'],
             'total_amt' => $netTotal,
             'payments' => $payments,
+            'credit_sale_amt' => $creditSaleAmt,
+            'refills_created' => $refillsCreated,
             'controlled_entries' => count($loggedControlled),
         ], $conn);
+        if ($creditOverrideLog !== null) {
+            audit_log('credit_limit_override', 'sale', (string)$sid, null, $creditOverrideLog, $conn);
+        }
         foreach ($loggedControlled as $lc) {
             audit_log('controlled_register_entry', 'controlled_register', (string)$lc['reg_id'], null, array_merge($lc, ['sale_id' => $sid]), $conn);
         }
@@ -394,10 +499,15 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
     $customerVerifiedRx = $opts['verified_rx_list'] ?? [];
     $controlledEntries = $opts['controlled_entries'] ?? [];
     $allergyConflicts = $opts['allergy_conflicts'] ?? [];
+    $isAdminActor = !empty($opts['is_admin']);
+    $loyaltyCtx = $opts['loyalty_ctx'] ?? null;
+    $creditSummary = $opts['credit_summary'] ?? null;
+    $shareToken = $opts['share_token'] ?? null;
 
     $saleId = (int)$saleInfo['sale_id'];
     $isFinalized = (($saleInfo['status'] ?? 'Finalized') === 'Finalized');
-    $availPts = max(0, (int)($saleInfo['loyalty_points'] ?? 0));
+    $availPts = $loyaltyCtx ? max(0, (int)$loyaltyCtx['pooled_points']) : max(0, (int)($saleInfo['loyalty_points'] ?? 0));
+    $tierInfo = $loyaltyCtx ? $loyaltyCtx['tier'] : loyalty_tier($availPts);
     $currencySymbol = (string)($settings['currency_symbol'] ?? get_currency_symbol());
 
     $hasScheduledRx = false;
@@ -417,10 +527,11 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
 
     $billDiscType = (string)($saleInfo['bill_discount_type'] ?? 'none');
     $billDiscVal = (float)($saleInfo['bill_discount_value'] ?? 0);
+    $promoDiscSaved = (float)($saleInfo['promo_discount_amt'] ?? 0);
     $loyaltyDisc = (float)($saleInfo['discount_amt'] ?? 0);
 
     // Compute live breakdown from items (and reconcile with saved snapshot when Finalized)
-    $calc = calculate_invoice_totals($items, $billDiscType, $billDiscVal, $loyaltyDisc);
+    $calc = calculate_invoice_totals($items, $billDiscType, $billDiscVal, $loyaltyDisc, $promoDiscSaved);
 
     $displaySubtotal = $isFinalized && (float)($saleInfo['subtotal_amt'] ?? 0) > 0
         ? (float)$saleInfo['subtotal_amt']
@@ -534,7 +645,12 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
         <div class="invoice-meta-item">
           <small><?= e($roleLabel) ?></small>
           <strong><?= e($saleInfo['emp_name'] ?: $fallbackEmp) ?></strong>
-          <div class="field-hint">Loyalty: <?= $availPts ?> pts</div>
+          <div class="field-hint">
+            Loyalty: <?= $availPts ?> pts (<?= e($tierInfo['label']) ?> <?= e(rtrim(rtrim(number_format((float)($tierInfo['multiplier'] ?? 1.0), 2), '0'), '.')) ?>x)
+            <?php if (!empty($loyaltyCtx['family_name'])): ?>
+              &bull; Family: <?= e($loyaltyCtx['family_name']) ?>
+            <?php endif; ?>
+          </div>
         </div>
         <div class="invoice-meta-item">
           <small>Invoice Status</small>
@@ -704,6 +820,12 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
                   <dd class="num">&minus;<?= e(format_currency($displayBillDisc)) ?></dd>
                 </div>
               <?php endif; ?>
+              <?php if (!empty($saleInfo['promo_code']) || $promoDiscSaved > 0): ?>
+                <div class="totals-row">
+                  <dt>Coupon Offer (<code><?= e($saleInfo['promo_code'] ?: 'PROMO') ?></code>)</dt>
+                  <dd class="num">&minus;<?= e(format_currency($promoDiscSaved)) ?></dd>
+                </div>
+              <?php endif; ?>
               <div class="totals-row is-subtle">
                 <dt>Taxable Value (Incl. in MRP)</dt>
                 <dd class="num"><?= e(format_currency($displayTaxable)) ?></dd>
@@ -727,6 +849,16 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
                 <dd class="num"><?= e(format_currency($displayTotal)) ?></dd>
               </div>
             </dl>
+            <?php if (!empty($saleInfo['promo_summary'])): ?>
+              <div class="alert alert-success" style="margin-block-start:0.55rem;padding:0.45rem 0.65rem;font-size:0.85rem;">
+                <span><strong>Applied Offer:</strong> <?= e($saleInfo['promo_summary']) ?></span>
+              </div>
+            <?php endif; ?>
+            <?php if (!empty($saleInfo['credit_due_date'])): ?>
+              <div class="field-hint" style="margin-block-start:0.35rem;">
+                Khata Credit Due Date: <strong><?= e($saleInfo['credit_due_date']) ?></strong>
+              </div>
+            <?php endif; ?>
             <div class="invoice-amount-words">
               <strong>Amount in Words:</strong> <?= e(amount_in_words($displayTotal, $currencySymbol)) ?>
             </div>
@@ -911,18 +1043,63 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
 
             <?php if ($maxRedeem > 0): ?>
               <div class="form-field">
-                <label for="redeem_points">Redeem Loyalty Points (Max <?= $maxRedeem ?> pts = <?= e(format_currency($maxRedeem)) ?>)</label>
+                <label for="redeem_points">Redeem Loyalty Points (Max <?= $maxRedeem ?> pts<?= !empty($loyaltyCtx['family_name']) ? ' — Family Pool' : '' ?>)</label>
                 <input type="number" id="redeem_points" name="redeem_points" min="0" max="<?= $maxRedeem ?>" value="<?= e($formRedeem) ?>">
               </div>
             <?php else: ?>
               <input type="hidden" id="redeem_points" name="redeem_points" value="0">
             <?php endif; ?>
+
+            <div class="form-field">
+              <label for="promo_code">Coupon / Promotion Code</label>
+              <div style="display:flex;gap:0.4rem;">
+                <input type="text" id="promo_code" name="promo_code" maxlength="40" value="<?= e((string)($postData['promo_code'] ?? '')) ?>" placeholder="e.g., SAVE10, FLAT25, BDAY-..." style="text-transform:uppercase;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-apply-promo">Apply</button>
+              </div>
+              <div id="promo-status-hint" class="field-hint"></div>
+            </div>
           </div>
+
+          <!-- Chronic Refill Schedule Toggle -->
+          <div class="card" style="background:var(--surface-2);padding:0.75rem 0.9rem;margin-block-end:1rem;">
+            <div style="display:flex;gap:0.85rem;align-items:center;flex-wrap:wrap;">
+              <label class="checkbox-inline" for="refill_enabled" style="margin:0;font-weight:600;">
+                <input type="checkbox" id="refill_enabled" name="refill_enabled" value="1"<?= (string)($postData['refill_enabled'] ?? '') === '1' ? ' checked' : '' ?>>
+                <span>Chronic Refill Reminder: Repeat every</span>
+              </label>
+              <input type="number" id="refill_interval_days" name="refill_interval_days" min="7" max="180" value="<?= e((string)($postData['refill_interval_days'] ?? '30')) ?>" style="width:82px;" aria-label="Repeat every N days">
+              <span>days</span>
+              <input type="text" name="refill_notes" maxlength="255" value="<?= e((string)($postData['refill_notes'] ?? '')) ?>" placeholder="Optional refill reminder note..." style="flex:1;min-width:180px;">
+            </div>
+          </div>
+
+          <?php if ($creditSummary && !empty($creditSummary['exists'])): ?>
+            <div class="card" style="background:var(--surface-2);padding:0.75rem 0.9rem;margin-block-end:1rem;">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;">
+                <div style="font-size:0.88rem;">
+                  <strong>Customer Credit (Khata):</strong>
+                  Limit <strong><?= e(format_currency((float)$creditSummary['credit_limit'])) ?></strong> &bull;
+                  Current Due <strong><?= e(format_currency((float)$creditSummary['current_due'])) ?></strong> &bull;
+                  Available <strong><?= e(format_currency((float)$creditSummary['available_credit'])) ?></strong>
+                </div>
+                <a href="customer-khata.php?cid=<?= (int)$saleInfo['c_id'] ?>" class="btn btn-ghost btn-sm">View Khata</a>
+              </div>
+              <?php if ($isAdminActor): ?>
+                <div style="margin-top:0.6rem;padding-top:0.6rem;border-top:1px dashed var(--border);display:flex;gap:0.65rem;align-items:center;flex-wrap:wrap;">
+                  <label class="checkbox-inline" for="credit_override_confirmed" style="margin:0;">
+                    <input type="checkbox" id="credit_override_confirmed" name="credit_override_confirmed" value="1"<?= (string)($postData['credit_override_confirmed'] ?? '') === '1' ? ' checked' : '' ?>>
+                    <span>Admin Override Credit Limit (if exceeded)</span>
+                  </label>
+                  <input type="text" id="credit_override_reason" name="credit_override_reason" maxlength="500" value="<?= e((string)($postData['credit_override_reason'] ?? '')) ?>" placeholder="Override justification (min 5 chars, logged to Audit Trail)..." style="flex:1;min-width:220px;">
+                </div>
+              <?php endif; ?>
+            </div>
+          <?php endif; ?>
 
           <!-- Live Calculated Payable Preview -->
           <div class="checkout-live-strip" id="checkout-live-strip" aria-live="polite">
             <div><small>Subtotal</small><strong id="co-subtotal"><?= e(format_currency($displaySubtotal)) ?></strong></div>
-            <div><small>Bill Discount</small><strong id="co-bill-disc">&minus;<?= e(format_currency($displayBillDisc)) ?></strong></div>
+            <div><small>Bill + Promo Disc.</small><strong id="co-bill-disc">&minus;<?= e(format_currency($displayBillDisc)) ?></strong></div>
             <div><small>Taxable</small><strong id="co-taxable"><?= e(format_currency($displayTaxable)) ?></strong></div>
             <div><small>CGST + SGST</small><strong id="co-gst"><?= e(format_currency($displayCgst + $displaySgst)) ?></strong></div>
             <div><small>Round-Off</small><strong id="co-round"><?= ($displayRoundOff >= 0 ? '+' : '') . e(format_currency($displayRoundOff)) ?></strong></div>
@@ -1003,6 +1180,11 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
             const fmt = (n) => (n < 0 ? '-' : '') + sym + Math.abs(n).toFixed(2);
 
             let currentGrand = 0;
+            let livePromoDiscount = 0;
+            const saleIdJs = <?= (int)$saleId ?>;
+            const promoInput = document.getElementById('promo_code');
+            const promoBtn = document.getElementById('btn-apply-promo');
+            const promoHint = document.getElementById('promo-status-hint');
 
             const computeTotals = () => {
               const subtotal = round2(items.reduce((s, it) => s + Number(it.tot_price || 0), 0));
@@ -1014,7 +1196,9 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
               } else if (dType === 'amount') {
                 billDisc = Math.min(subtotal, dVal);
               }
-              const ratio = subtotal > 0 ? (subtotal - billDisc) / subtotal : 1;
+              const promoDisc = Math.min(Math.max(0, round2(livePromoDiscount)), Math.max(0, round2(subtotal - billDisc)));
+              const totalDisc = Math.min(subtotal, round2(billDisc + promoDisc));
+              const ratio = subtotal > 0 ? (subtotal - totalDisc) / subtotal : 1;
               let taxable = 0, cgst = 0, sgst = 0;
               for (const it of items) {
                 const eff = round2(Number(it.tot_price || 0) * ratio);
@@ -1027,7 +1211,7 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
                 cgst = round2(cgst + c);
                 sgst = round2(sgst + s);
               }
-              const afterBill = Math.max(0, round2(subtotal - billDisc));
+              const afterBill = Math.max(0, round2(subtotal - totalDisc));
               const maxPts = Math.min(availPts, Math.floor(afterBill));
               if (redeemEl && redeemEl.type === 'number') {
                 redeemEl.max = String(maxPts);
@@ -1039,7 +1223,7 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
 
               currentGrand = grand;
               document.getElementById('co-subtotal').textContent = fmt(subtotal);
-              document.getElementById('co-bill-disc').textContent = '-' + fmt(billDisc);
+              document.getElementById('co-bill-disc').textContent = '-' + fmt(totalDisc);
               document.getElementById('co-taxable').textContent = fmt(taxable);
               document.getElementById('co-gst').textContent = fmt(round2(cgst + sgst));
               document.getElementById('co-round').textContent = (roundOff >= 0 ? '+' : '') + fmt(roundOff);
@@ -1052,6 +1236,36 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
               }
               updatePaymentBalance();
             };
+
+            if (promoBtn && promoInput) {
+              promoBtn.addEventListener('click', () => {
+                const code = (promoInput.value || '').trim();
+                if (!code) {
+                  livePromoDiscount = 0;
+                  if (promoHint) promoHint.textContent = '';
+                  computeTotals();
+                  return;
+                }
+                if (promoHint) promoHint.textContent = 'Validating coupon...';
+                fetch('coupon-validate-api.php?sid=' + encodeURIComponent(String(saleIdJs)) + '&code=' + encodeURIComponent(code))
+                  .then((r) => r.json())
+                  .then((data) => {
+                    if (data.ok) {
+                      livePromoDiscount = Number(data.discount_amt || 0);
+                      if (promoHint) promoHint.textContent = 'Applied: ' + (data.summary || code) + ' (-' + fmt(livePromoDiscount) + ')';
+                    } else {
+                      livePromoDiscount = 0;
+                      if (promoHint) promoHint.textContent = 'Invalid: ' + (data.error || 'Coupon not eligible.');
+                    }
+                    computeTotals();
+                  })
+                  .catch(() => {
+                    livePromoDiscount = 0;
+                    if (promoHint) promoHint.textContent = 'Could not validate coupon right now.';
+                    computeTotals();
+                  });
+              });
+            }
 
             const updateRemoveButtons = () => {
               const rows = rowsWrap.querySelectorAll('[data-payment-row]');
@@ -1225,6 +1439,45 @@ function render_pos_invoice_view(array $saleInfo, array $items, array $payments,
           </dialog>
         <?php endif; ?>
       <?php else: ?>
+        <?php if ($isFinalized):
+          $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+          $host = (string)($_SERVER['HTTP_HOST'] ?? 'localhost');
+          $baseDir = rtrim(str_replace('\\', '/', dirname((string)($_SERVER['SCRIPT_NAME'] ?? ''))), '/');
+          $publicUrl = $shareToken ? ($scheme . '://' . $host . $baseDir . '/receipt-public.php?token=' . $shareToken['token']) : '';
+          $waShareMsg = $shareToken
+              ? ('Thank you for visiting ' . ($settings['pharmacy_name'] ?? 'Pharmacia') . '! View your digital tax invoice #' . $saleId . ' (' . format_currency($displayTotal) . '): ' . $publicUrl)
+              : '';
+        ?>
+          <div class="card no-print" style="background:var(--surface-2);padding:0.9rem 1rem;margin-block:1rem;">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.75rem;">
+              <div>
+                <strong>Shareable Digital Receipt Link (WhatsApp Ready)</strong>
+                <div class="field-hint">Expiring 32-character tokenised read-only public receipt URL (no login needed).</div>
+              </div>
+              <form method="post" action="<?= e($selfUrl) ?>?sid=<?= $saleId ?>" style="display:inline-flex;gap:0.45rem;align-items:center;">
+                <?= csrf_field() ?>
+                <select name="share_expiry_hours" aria-label="Link validity" style="width:auto;">
+                  <option value="24">24 Hours</option>
+                  <option value="168" selected>7 Days</option>
+                  <option value="720">30 Days</option>
+                </select>
+                <button type="submit" name="generate_share_token" value="1" class="btn btn-secondary btn-sm">
+                  <?= icon('sparkles', 14) ?><span><?= $shareToken ? 'Regenerate Link' : 'Generate Share Link' ?></span>
+                </button>
+              </form>
+            </div>
+            <?php if ($shareToken): ?>
+              <div style="margin-top:0.75rem;display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;">
+                <input type="text" id="public-receipt-url" value="<?= e($publicUrl) ?>" readonly style="flex:1;min-width:240px;font-family:monospace;font-size:0.85rem;">
+                <button type="button" class="btn btn-sm btn-secondary" onclick="var i=document.getElementById('public-receipt-url');i.select();navigator.clipboard&&navigator.clipboard.writeText(i.value);">Copy</button>
+                <a href="receipt-public.php?token=<?= e($shareToken['token']) ?>" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-secondary">Open</a>
+                <a href="<?= e(build_whatsapp_url((string)($saleInfo['c_phno'] ?? ''), $waShareMsg)) ?>" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-success-soft">Share on WhatsApp</a>
+              </div>
+              <div class="field-hint" style="margin-top:0.35rem;">Expires: <strong><?= e($shareToken['expires_at']) ?></strong> &bull; Views: <?= (int)$shareToken['view_count'] ?></div>
+            <?php endif; ?>
+          </div>
+        <?php endif; ?>
+
         <div class="form-actions no-print">
           <?php if (!$isFinalized): ?>
             <a href="<?= e($pos1Url) ?>?sid=<?= $saleId ?>" class="btn btn-secondary">

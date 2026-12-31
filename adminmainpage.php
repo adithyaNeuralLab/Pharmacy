@@ -3,6 +3,7 @@ require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/layout.php';
 require_once __DIR__ . '/includes/pharmacy_helpers.php';
+require_once __DIR__ . '/includes/customer_helpers.php';
 
 require_admin();
 ensure_pharmacy_upgrade_schema($conn);
@@ -93,6 +94,9 @@ if ($resSales) {
 $adminUid = (int)($_SESSION['admin_id'] ?? 1);
 $dashboardAlerts = fetch_user_notifications($conn, 'admin', $adminUid, 6, false);
 $dashboardUnreadAlerts = count_unread_notifications($conn, 'admin', $adminUid);
+$celebrationOffers = ensure_celebration_coupons($conn, 7);
+$refillsDueWeek = get_refills_due_window($conn, 7);
+$pharmName = (string)($settings['pharmacy_name'] ?? 'Pharmacia');
 
 $headerBtn = '<a href="pos1.php" class="btn btn-primary btn-sm">' . icon('plus', 16) . '<span>New Sale</span></a>';
 render_page_start('Admin Dashboard', 'admin', (string)$_SESSION['user'], 'Overview of inventory health, sales activity, and alerts', $headerBtn);
@@ -201,6 +205,51 @@ render_page_start('Admin Dashboard', 'admin', (string)$_SESSION['user'], 'Overvi
           <?php endif; ?>
         </div>
       <?php endforeach; ?>
+    </div>
+  <?php endif; ?>
+</section>
+
+<section class="card" aria-label="Birthday and Anniversary Offers" style="margin-block-end: 1.25rem;">
+  <div class="card-header">
+    <div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap;">
+      <h2 class="card-title"><?= icon('sparkles', 18) ?> Birthday &amp; Anniversary Offers (Next 7 Days)</h2>
+      <span class="badge badge-info"><?= count($celebrationOffers) ?> offer<?= count($celebrationOffers) === 1 ? '' : 's' ?></span>
+      <?php if (!empty($refillsDueWeek)): ?>
+        <a href="refills.php" class="badge badge-warning" style="text-decoration:none;"><?= count($refillsDueWeek) ?> refill<?= count($refillsDueWeek) === 1 ? '' : 's' ?> due this week</a>
+      <?php endif; ?>
+    </div>
+    <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
+      <a href="promotions.php" class="btn btn-ghost btn-sm">All Coupons</a>
+      <a href="customer-khata.php" class="btn btn-ghost btn-sm">Customer Khata</a>
+    </div>
+  </div>
+  <?php if (empty($celebrationOffers)): ?>
+    <p class="empty-state" style="padding:1rem;">No customer birthdays or anniversaries in the next 7 days. Auto-generated one-time coupons will appear here automatically.</p>
+  <?php else: ?>
+    <div class="table-wrapper">
+      <table class="data-table compact-table">
+        <thead>
+          <tr><th>Customer</th><th>Occasion</th><th>One-Time Coupon</th><th>Offer</th><th>Share</th></tr>
+        </thead>
+        <tbody>
+          <?php foreach ($celebrationOffers as $co):
+            $wish = 'Happy ' . $co['occasion'] . ', ' . $co['customer_name'] . '! Enjoy ' . (int)$co['discount_pct'] . '% OFF at ' . $pharmName . ' with your personal one-time coupon: ' . $co['code'] . ' (valid until ' . $co['valid_to'] . ').';
+          ?>
+            <tr>
+              <td><strong><?= e($co['customer_name']) ?></strong></td>
+              <td><span class="badge <?= $co['occasion_type'] === 'birthday' ? 'badge-info' : 'badge-warning' ?>"><?= e($co['occasion']) ?> (<?= e($co['occasion_date']) ?>)</span></td>
+              <td><code><strong><?= e($co['code']) ?></strong></code></td>
+              <td><?= (int)$co['discount_pct'] ?>% Off <?= $co['is_used'] ? '<span class="badge badge-neutral">Used</span>' : '<span class="badge badge-success">Active</span>' ?></td>
+              <td>
+                <div class="table-actions">
+                  <a class="btn btn-sm btn-success-soft" href="<?= e(build_whatsapp_url($co['c_phno'], $wish)) ?>" target="_blank" rel="noopener noreferrer">WhatsApp</a>
+                  <a class="btn btn-sm btn-secondary" href="<?= e(build_sms_url($co['c_phno'], $wish)) ?>">SMS</a>
+                </div>
+              </td>
+            </tr>
+          <?php endforeach; ?>
+        </tbody>
+      </table>
     </div>
   <?php endif; ?>
 </section>

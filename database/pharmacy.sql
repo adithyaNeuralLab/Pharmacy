@@ -10,6 +10,12 @@ CREATE DATABASE IF NOT EXISTS `pharmacy`
 USE `pharmacy`;
 
 SET FOREIGN_KEY_CHECKS = 0;
+DROP TABLE IF EXISTS `invoice_share_tokens`;
+DROP TABLE IF EXISTS `promotion_redemptions`;
+DROP TABLE IF EXISTS `promotions`;
+DROP TABLE IF EXISTS `chronic_refills`;
+DROP TABLE IF EXISTS `customer_credit_entries`;
+DROP TABLE IF EXISTS `family_groups`;
 DROP TABLE IF EXISTS `supplier_payment_allocations`;
 DROP TABLE IF EXISTS `supplier_payments`;
 DROP TABLE IF EXISTS `purchase_invoices`;
@@ -264,7 +270,19 @@ CREATE TABLE `purchase_order_items` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------
--- 9. Customers (with Clinical Profile & Loyalty Points)
+-- 9a. Family / Household Groups (Shared Loyalty Points)
+-- ----------------------------------------------------------------------------
+CREATE TABLE `family_groups` (
+  `family_id` INT NOT NULL AUTO_INCREMENT,
+  `family_name` VARCHAR(120) NOT NULL,
+  `head_c_id` INT DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`family_id`),
+  KEY `idx_fg_head` (`head_c_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------------------------
+-- 9. Customers (with Clinical Profile, Credit Khata, Family & Loyalty Points)
 -- ----------------------------------------------------------------------------
 CREATE TABLE `customer` (
   `c_id` INT NOT NULL,
@@ -273,6 +291,7 @@ CREATE TABLE `customer` (
   `c_age` INT NOT NULL,
   `c_sex` VARCHAR(15) NOT NULL,
   `date_of_birth` DATE DEFAULT NULL,
+  `anniversary_date` DATE DEFAULT NULL,
   `gender` VARCHAR(20) NOT NULL DEFAULT '',
   `blood_group` VARCHAR(10) NOT NULL DEFAULT '',
   `known_allergies` TEXT DEFAULT NULL,
@@ -281,8 +300,14 @@ CREATE TABLE `customer` (
   `c_phno` VARCHAR(20) NOT NULL,
   `c_mail` VARCHAR(100) NOT NULL,
   `loyalty_points` INT NOT NULL DEFAULT 0,
+  `credit_limit` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `credit_due_days` INT NOT NULL DEFAULT 30,
+  `family_id` INT DEFAULT NULL,
   PRIMARY KEY (`c_id`),
-  FULLTEXT KEY `ft_customer_search` (`c_fname`, `c_lname`, `c_phno`, `c_mail`)
+  KEY `idx_cust_family` (`family_id`),
+  FULLTEXT KEY `ft_customer_search` (`c_fname`, `c_lname`, `c_phno`, `c_mail`),
+  CONSTRAINT `fk_cust_family` FOREIGN KEY (`family_id`) REFERENCES `family_groups` (`family_id`)
+    ON DELETE SET NULL ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------
@@ -357,6 +382,11 @@ CREATE TABLE `sales` (
   `bill_discount_type` ENUM('none', 'percent', 'amount') NOT NULL DEFAULT 'none',
   `bill_discount_value` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
   `bill_discount_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `promo_id` INT DEFAULT NULL,
+  `promo_code` VARCHAR(40) DEFAULT NULL,
+  `promo_discount_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `promo_summary` VARCHAR(255) DEFAULT NULL,
+  `credit_due_date` DATE DEFAULT NULL,
   `taxable_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
   `cgst_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
   `sgst_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
@@ -463,18 +493,22 @@ CREATE TABLE `returns` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------
--- 14. Customer Loyalty Ledger
+-- 14. Customer Loyalty Ledger (with 12-Month Expiry & FIFO Remaining Lots)
 -- ----------------------------------------------------------------------------
 CREATE TABLE `loyalty_transactions` (
   `tx_id` INT NOT NULL AUTO_INCREMENT,
   `c_id` INT NOT NULL,
   `sale_id` INT DEFAULT NULL,
-  `tx_type` ENUM('Earn', 'Redeem', 'Adjust') NOT NULL,
+  `tx_type` ENUM('Earn', 'Redeem', 'Adjust', 'Expire') NOT NULL,
   `points` INT NOT NULL,
+  `remaining_points` INT NOT NULL DEFAULT 0,
+  `expires_at` DATE DEFAULT NULL,
+  `is_expired` TINYINT(1) NOT NULL DEFAULT 0,
   `description` VARCHAR(255) NOT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`tx_id`),
   KEY `idx_loy_cust` (`c_id`),
+  KEY `idx_loy_expiry` (`is_expired`, `expires_at`),
   CONSTRAINT `fk_loy_cust` FOREIGN KEY (`c_id`) REFERENCES `customer` (`c_id`)
     ON DELETE CASCADE ON UPDATE CASCADE,
   CONSTRAINT `fk_loy_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`sale_id`)
@@ -816,6 +850,132 @@ CREATE TABLE `supplier_payment_allocations` (
     ON DELETE CASCADE ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- ----------------------------------------------------------------------------
+-- 22. Customer Credit Sales ("Khata") Ledger
+-- ----------------------------------------------------------------------------
+CREATE TABLE `customer_credit_entries` (
+  `entry_id` INT NOT NULL AUTO_INCREMENT,
+  `c_id` INT NOT NULL,
+  `sale_id` INT DEFAULT NULL,
+  `entry_type` ENUM('Charge', 'Payment', 'Adjustment') NOT NULL DEFAULT 'Charge',
+  `amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `payment_mode` ENUM('Credit', 'Cash', 'UPI', 'Card', 'Bank', 'Cheque') NOT NULL DEFAULT 'Credit',
+  `reference_no` VARCHAR(100) DEFAULT NULL,
+  `due_date` DATE DEFAULT NULL,
+  `paid_amt` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `status` ENUM('Unpaid', 'Partial', 'Paid', 'Settled') NOT NULL DEFAULT 'Unpaid',
+  `notes` VARCHAR(255) DEFAULT NULL,
+  `created_by` VARCHAR(100) NOT NULL DEFAULT '',
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`entry_id`),
+  KEY `idx_cce_cust_date` (`c_id`, `created_at`),
+  KEY `idx_cce_overdue` (`entry_type`, `status`, `due_date`),
+  CONSTRAINT `fk_cce_cust` FOREIGN KEY (`c_id`) REFERENCES `customer` (`c_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_cce_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`sale_id`)
+    ON DELETE SET NULL ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------------------------
+-- 23. Chronic Refill Schedules & Reminders
+-- ----------------------------------------------------------------------------
+CREATE TABLE `chronic_refills` (
+  `refill_id` INT NOT NULL AUTO_INCREMENT,
+  `c_id` INT NOT NULL,
+  `sale_id` INT DEFAULT NULL,
+  `med_id` INT NOT NULL,
+  `med_name` VARCHAR(120) NOT NULL,
+  `qty` INT NOT NULL DEFAULT 1,
+  `interval_days` INT NOT NULL DEFAULT 30,
+  `last_filled_date` DATE NOT NULL,
+  `next_due_date` DATE NOT NULL,
+  `last_reminded_at` DATETIME DEFAULT NULL,
+  `status` ENUM('Active', 'Paused', 'Completed') NOT NULL DEFAULT 'Active',
+  `notes` VARCHAR(255) DEFAULT NULL,
+  `created_by` VARCHAR(100) NOT NULL DEFAULT '',
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`refill_id`),
+  KEY `idx_cref_due` (`status`, `next_due_date`),
+  KEY `idx_cref_cust` (`c_id`),
+  CONSTRAINT `fk_cref_cust` FOREIGN KEY (`c_id`) REFERENCES `customer` (`c_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_cref_med` FOREIGN KEY (`med_id`) REFERENCES `meds` (`med_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_cref_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`sale_id`)
+    ON DELETE SET NULL ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------------------------
+-- 24. Coupons, Promotions & Redemptions (incl. Birthday / Anniversary Offers)
+-- ----------------------------------------------------------------------------
+CREATE TABLE `promotions` (
+  `promo_id` INT NOT NULL AUTO_INCREMENT,
+  `code` VARCHAR(40) NOT NULL,
+  `name` VARCHAR(120) NOT NULL,
+  `promo_type` ENUM('percent', 'flat', 'bogo', 'free_item') NOT NULL DEFAULT 'percent',
+  `discount_value` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `min_cart_value` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `scope_type` ENUM('all', 'category', 'medicine') NOT NULL DEFAULT 'all',
+  `scope_value` VARCHAR(100) NOT NULL DEFAULT '',
+  `free_med_id` INT DEFAULT NULL,
+  `free_qty` INT NOT NULL DEFAULT 1,
+  `valid_from` DATE NOT NULL,
+  `valid_to` DATE NOT NULL,
+  `max_uses` INT DEFAULT NULL,
+  `per_customer_limit` INT NOT NULL DEFAULT 1,
+  `used_count` INT NOT NULL DEFAULT 0,
+  `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+  `target_customer_id` INT DEFAULT NULL,
+  `occasion_type` ENUM('general', 'birthday', 'anniversary') NOT NULL DEFAULT 'general',
+  `created_by` VARCHAR(100) NOT NULL DEFAULT 'admin',
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`promo_id`),
+  UNIQUE KEY `uq_promo_code` (`code`),
+  KEY `idx_promo_active_dates` (`is_active`, `valid_from`, `valid_to`),
+  KEY `idx_promo_target_cust` (`target_customer_id`),
+  CONSTRAINT `fk_promo_free_med` FOREIGN KEY (`free_med_id`) REFERENCES `meds` (`med_id`)
+    ON DELETE SET NULL ON UPDATE CASCADE,
+  CONSTRAINT `fk_promo_target_cust` FOREIGN KEY (`target_customer_id`) REFERENCES `customer` (`c_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `promotion_redemptions` (
+  `redemption_id` INT NOT NULL AUTO_INCREMENT,
+  `promo_id` INT NOT NULL,
+  `sale_id` INT NOT NULL,
+  `c_id` INT NOT NULL,
+  `discount_amt` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `free_item_note` VARCHAR(255) DEFAULT NULL,
+  `redeemed_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`redemption_id`),
+  KEY `idx_pr_promo_cust` (`promo_id`, `c_id`),
+  KEY `idx_pr_sale` (`sale_id`),
+  CONSTRAINT `fk_pr_promo` FOREIGN KEY (`promo_id`) REFERENCES `promotions` (`promo_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_pr_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`sale_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT `fk_pr_cust` FOREIGN KEY (`c_id`) REFERENCES `customer` (`c_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------------------------
+-- 25. Shareable Public Invoice Receipt Tokens (Expiring 32-char Token)
+-- ----------------------------------------------------------------------------
+CREATE TABLE `invoice_share_tokens` (
+  `token_id` INT NOT NULL AUTO_INCREMENT,
+  `sale_id` INT NOT NULL,
+  `token` CHAR(32) NOT NULL,
+  `expires_at` DATETIME NOT NULL,
+  `created_by` VARCHAR(100) NOT NULL DEFAULT '',
+  `view_count` INT NOT NULL DEFAULT 0,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`token_id`),
+  UNIQUE KEY `uq_ist_token` (`token`),
+  KEY `idx_ist_sale_exp` (`sale_id`, `expires_at`),
+  CONSTRAINT `fk_ist_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`sale_id`)
+    ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- ============================================================================
 -- Triggers
 -- ============================================================================
@@ -915,6 +1075,8 @@ BEGIN
   DECLARE `v_disc_type` VARCHAR(16) DEFAULT 'none';
   DECLARE `v_disc_val` DECIMAL(10,2) DEFAULT 0.00;
   DECLARE `v_bill_disc` DECIMAL(10,2) DEFAULT 0.00;
+  DECLARE `v_promo_disc` DECIMAL(10,2) DEFAULT 0.00;
+  DECLARE `v_eff_disc` DECIMAL(10,2) DEFAULT 0.00;
   DECLARE `v_loyalty_disc` DECIMAL(10,2) DEFAULT 0.00;
   DECLARE `v_ratio` DECIMAL(14,8) DEFAULT 1.00000000;
   DECLARE `v_taxable` DECIMAL(10,2) DEFAULT 0.00;
@@ -928,8 +1090,9 @@ BEGIN
          COALESCE(`total_amt`, 0.00),
          COALESCE(`bill_discount_type`, 'none'),
          COALESCE(`bill_discount_value`, 0.00),
+         COALESCE(`promo_discount_amt`, 0.00),
          COALESCE(`discount_amt`, 0.00)
-  INTO `v_status`, `v_existing_total`, `v_disc_type`, `v_disc_val`, `v_loyalty_disc`
+  INTO `v_status`, `v_existing_total`, `v_disc_type`, `v_disc_val`, `v_promo_disc`, `v_loyalty_disc`
   FROM `sales`
   WHERE `sale_id` = `sid`
   LIMIT 1;
@@ -949,8 +1112,11 @@ BEGIN
       SET `v_bill_disc` = 0.00;
     END IF;
 
+    SET `v_promo_disc` = LEAST(GREATEST(0.00, `v_promo_disc`), GREATEST(0.00, `v_subtotal` - `v_bill_disc`));
+    SET `v_eff_disc` = LEAST(`v_subtotal`, ROUND(`v_bill_disc` + `v_promo_disc`, 2));
+
     IF `v_subtotal` > 0 THEN
-      SET `v_ratio` = (`v_subtotal` - `v_bill_disc`) / `v_subtotal`;
+      SET `v_ratio` = (`v_subtotal` - `v_eff_disc`) / `v_subtotal`;
     ELSE
       SET `v_ratio` = 1.00000000;
     END IF;
@@ -968,8 +1134,8 @@ BEGIN
     FROM `sales_items`
     WHERE `sale_id` = `sid`;
 
-    SET `v_loyalty_disc` = LEAST(GREATEST(0.00, `v_loyalty_disc`), GREATEST(0.00, `v_subtotal` - `v_bill_disc`));
-    SET `v_net_before_round` = GREATEST(0.00, ROUND(`v_subtotal` - `v_bill_disc` - `v_loyalty_disc`, 2));
+    SET `v_loyalty_disc` = LEAST(GREATEST(0.00, `v_loyalty_disc`), GREATEST(0.00, `v_subtotal` - `v_eff_disc`));
+    SET `v_net_before_round` = GREATEST(0.00, ROUND(`v_subtotal` - `v_eff_disc` - `v_loyalty_disc`, 2));
     SET `v_rounded` = ROUND(`v_net_before_round`, 0);
     SET `v_round_off` = ROUND(`v_rounded` - `v_net_before_round`, 2);
     SET `total` = `v_rounded`;
@@ -977,6 +1143,7 @@ BEGIN
     UPDATE `sales`
     SET `subtotal_amt` = `v_subtotal`,
         `bill_discount_amt` = `v_bill_disc`,
+        `promo_discount_amt` = `v_promo_disc`,
         `discount_amt` = `v_loyalty_disc`,
         `taxable_amt` = `v_taxable`,
         `cgst_amt` = `v_cgst`,
@@ -1193,10 +1360,10 @@ BEGIN
 END$$
 DELIMITER ;
 
-INSERT INTO `customer` (`c_id`, `c_fname`, `c_lname`, `c_age`, `c_sex`, `date_of_birth`, `gender`, `blood_group`, `known_allergies`, `chronic_conditions`, `emergency_contact`, `c_phno`, `c_mail`, `loyalty_points`) VALUES
-(401, 'Kavya', 'Nair', 29, 'Female', '1997-04-12', 'Female', 'O+', 'Penicillin, Amoxicillin', 'Seasonal Allergic Rhinitis', 'Ramesh Nair (+91 98450 99111)', '9845011122', 'kavya.nair@example.com', 126),
-(402, 'Suresh', 'Kulkarni', 54, 'Male', '1972-09-25', 'Male', 'B+', 'Ibuprofen, NSAID', 'Hypertension, Type 2 Diabetes', 'Latha Kulkarni (+91 98450 99222)', '9845022233', 'suresh.k@example.com', 240),
-(403, 'Meera', 'Pai', 41, 'Female', '1985-02-18', 'Female', 'A+', NULL, 'Mild Bronchial Asthma', 'Prakash Pai (+91 98450 99333)', '9845033344', 'meera.pai@example.com', 65);
+INSERT INTO `customer` (`c_id`, `c_fname`, `c_lname`, `c_age`, `c_sex`, `date_of_birth`, `anniversary_date`, `gender`, `blood_group`, `known_allergies`, `chronic_conditions`, `emergency_contact`, `c_phno`, `c_mail`, `loyalty_points`, `credit_limit`, `credit_due_days`, `family_id`) VALUES
+(401, 'Kavya', 'Nair', 29, 'Female', '1997-04-12', '2022-06-15', 'Female', 'O+', 'Penicillin, Amoxicillin', 'Seasonal Allergic Rhinitis', 'Ramesh Nair (+91 98450 99111)', '9845011122', 'kavya.nair@example.com', 126, 2000.00, 15, NULL),
+(402, 'Suresh', 'Kulkarni', 54, 'Male', '1972-09-25', '1999-11-20', 'Male', 'B+', 'Ibuprofen, NSAID', 'Hypertension, Type 2 Diabetes', 'Latha Kulkarni (+91 98450 99222)', '9845022233', 'suresh.k@example.com', 240, 5000.00, 30, NULL),
+(403, 'Meera', 'Pai', 41, 'Female', '1985-02-18', NULL, 'Female', 'A+', NULL, 'Mild Bronchial Asthma', 'Prakash Pai (+91 98450 99333)', '9845033344', 'meera.pai@example.com', 65, 1000.00, 30, NULL);
 
 INSERT INTO `customer_allergies` (`c_id`, `ingredient`, `severity`, `reaction_notes`) VALUES
 (401, 'Penicillin', 'Severe', 'Hives and airway tightness — avoid all beta-lactams'),
@@ -1261,13 +1428,13 @@ INSERT INTO `returns` (`return_type`, `sale_id`, `sup_id`, `med_id`, `batch_no`,
 ('Customer', 1, NULL, 101, 'BCH-101A', 1, 18.50, 'Customer purchased extra strip by mistake (unopened)', 'Refunded', DATE_SUB(CURDATE(), INTERVAL 3 DAY), 'Ananya Rao'),
 ('Supplier', NULL, 202, 102, 'BCH-102A', 5, 190.00, 'Near-expiry outer carton damage reported on audit', 'Credited', DATE_SUB(CURDATE(), INTERVAL 1 DAY), 'admin');
 
-INSERT INTO `loyalty_transactions` (`c_id`, `sale_id`, `tx_type`, `points`, `description`) VALUES
-(401, 1, 'Earn', 26, 'Points earned on Invoice #1'),
-(401, NULL, 'Adjust', 100, 'Welcome loyalty bonus'),
-(402, 2, 'Earn', 22, 'Points earned on Invoice #2'),
-(402, NULL, 'Adjust', 218, 'Senior citizen loyalty balance'),
-(403, 3, 'Earn', 19, 'Points earned on Invoice #3'),
-(403, NULL, 'Adjust', 46, 'Opening loyalty balance');
+INSERT INTO `loyalty_transactions` (`c_id`, `sale_id`, `tx_type`, `points`, `remaining_points`, `expires_at`, `is_expired`, `description`) VALUES
+(401, 1, 'Earn', 26, 26, DATE_ADD(CURDATE(), INTERVAL 11 MONTH), 0, 'Points earned on Invoice #1'),
+(401, NULL, 'Adjust', 100, 100, DATE_ADD(CURDATE(), INTERVAL 10 MONTH), 0, 'Welcome loyalty bonus'),
+(402, 2, 'Earn', 22, 22, DATE_ADD(CURDATE(), INTERVAL 12 MONTH), 0, 'Points earned on Invoice #2'),
+(402, NULL, 'Adjust', 218, 218, DATE_ADD(CURDATE(), INTERVAL 9 MONTH), 0, 'Senior citizen loyalty balance'),
+(403, 3, 'Earn', 19, 19, DATE_ADD(CURDATE(), INTERVAL 12 MONTH), 0, 'Points earned on Invoice #3'),
+(403, NULL, 'Adjust', 46, 46, DATE_ADD(CURDATE(), INTERVAL 20 DAY), 0, 'Opening loyalty balance (expiring soon)');
 
 INSERT INTO `controlled_register` (`entry_date`, `sale_id`, `med_id`, `drug_schedule`, `batch_no`, `qty_dispensed`, `patient_name`, `patient_age`, `patient_address`, `doctor_name`, `doctor_reg_no`, `pharmacist_id`, `balance_after`) VALUES
 (CURDATE(), 3, 105, 'H1', 'BCH-105A', 2, 'Meera Pai', 41, 'Main Road, Puttur, Karnataka', 'Dr. Shreya Kamath', 'KMC-51904', 2, 110);
@@ -1306,3 +1473,15 @@ INSERT INTO `supplier_payments` (`payment_id`, `sup_id`, `payment_date`, `paymen
 
 INSERT INTO `supplier_payment_allocations` (`payment_id`, `invoice_id`, `allocated_amt`) VALUES
 (1, 1, 1000.00);
+
+INSERT INTO `customer_credit_entries` (`c_id`, `sale_id`, `entry_type`, `amount`, `payment_mode`, `reference_no`, `due_date`, `paid_amt`, `status`, `notes`, `created_by`) VALUES
+(402, NULL, 'Charge', 450.00, 'Credit', 'OPENING-KHATA', DATE_SUB(CURDATE(), INTERVAL 10 DAY), 0.00, 'Unpaid', 'Opening monthly chronic refill khata balance', 'admin');
+
+INSERT INTO `chronic_refills` (`c_id`, `sale_id`, `med_id`, `med_name`, `qty`, `interval_days`, `last_filled_date`, `next_due_date`, `status`, `notes`, `created_by`) VALUES
+(402, 2, 106, 'Omeprazole 20mg', 2, 30, DATE_SUB(CURDATE(), INTERVAL 28 DAY), DATE_ADD(CURDATE(), INTERVAL 2 DAY), 'Active', 'Daily gastric protection refill', 'admin'),
+(401, 1, 104, 'Cetirizine 10mg', 1, 15, DATE_SUB(CURDATE(), INTERVAL 15 DAY), CURDATE(), 'Active', 'Seasonal allergic rhinitis refill', 'Ananya Rao');
+
+INSERT INTO `promotions` (`code`, `name`, `promo_type`, `discount_value`, `min_cart_value`, `scope_type`, `scope_value`, `free_med_id`, `free_qty`, `valid_from`, `valid_to`, `max_uses`, `per_customer_limit`, `used_count`, `is_active`, `target_customer_id`, `occasion_type`, `created_by`) VALUES
+('SAVE10', '10% Off Orders Above ₹100', 'percent', 10.00, 100.00, 'all', '', NULL, 1, DATE_SUB(CURDATE(), INTERVAL 30 DAY), DATE_ADD(CURDATE(), INTERVAL 365 DAY), 500, 5, 0, 1, NULL, 'general', 'admin'),
+('FLAT25', 'Flat ₹25 Off Above ₹150', 'flat', 25.00, 150.00, 'all', '', NULL, 1, DATE_SUB(CURDATE(), INTERVAL 30 DAY), DATE_ADD(CURDATE(), INTERVAL 365 DAY), 250, 3, 0, 1, NULL, 'general', 'admin'),
+('TABBOGO', 'Buy 1 Get 1 Free on Tablets', 'bogo', 0.00, 0.00, 'category', 'Tablet', NULL, 1, DATE_SUB(CURDATE(), INTERVAL 30 DAY), DATE_ADD(CURDATE(), INTERVAL 365 DAY), 100, 2, 0, 1, NULL, 'general', 'admin');

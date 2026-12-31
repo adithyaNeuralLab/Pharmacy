@@ -225,7 +225,7 @@ render_page_start('Supplier Payments', 'admin', (string)$_SESSION['user'], 'Reco
                 <th class="num">Bill Total</th>
                 <th class="num">Already Paid</th>
                 <th class="num">Outstanding</th>
-                <th style="min-width:170px;">Allocate Now (<?= e(currency_symbol()) ?>)</th>
+                <th style="min-width:170px;">Allocate Now (<?= e(get_currency_symbol()) ?>)</th>
               </tr>
             </thead>
             <tbody>

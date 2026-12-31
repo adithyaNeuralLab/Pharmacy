@@ -10,9 +10,11 @@ ensure_pharmacy_upgrade_schema($conn);
 $rows = [];
 $res = $conn->query(
     'SELECT c.c_id, c.c_fname, c.c_lname, c.c_age, c.c_sex, c.blood_group, c.known_allergies, c.chronic_conditions,
-            c.c_phno, c.c_mail, c.loyalty_points,
+            c.c_phno, c.c_mail, c.loyalty_points, c.credit_limit, c.family_id, fg.family_name,
             (SELECT COUNT(*) FROM customer_allergies ca WHERE ca.c_id = c.c_id) AS allergy_count
-     FROM customer c ORDER BY c.c_id ASC'
+     FROM customer c
+     LEFT JOIN family_groups fg ON fg.family_id = c.family_id
+     ORDER BY c.c_id ASC'
 );
 if ($res) {
     while ($r = $res->fetch_assoc()) {
@@ -20,7 +22,9 @@ if ($res) {
     }
 }
 
-$headerBtn = '<a href="customer-add.php" class="btn btn-primary btn-sm">' . icon('plus', 16) . '<span>Add Customer</span></a>';
+$headerBtn = '<a href="customer-khata.php" class="btn btn-secondary btn-sm">' . icon('receipt', 15) . '<span>Credit Khata</span></a> '
+    . '<a href="refills.php" class="btn btn-secondary btn-sm">' . icon('repeat', 15) . '<span>Refills Due</span></a> '
+    . '<a href="customer-add.php" class="btn btn-primary btn-sm">' . icon('plus', 16) . '<span>Add Customer</span></a>';
 render_page_start('Customers', 'admin', (string)$_SESSION['user'], 'Manage registered pharmacy customers and contact details', $headerBtn);
 ?>
 
@@ -66,7 +70,10 @@ render_page_start('Customers', 'admin', (string)$_SESSION['user'], 'Manage regis
               <td class="num" data-value="<?= (int)$row['c_id'] ?>">#<?= (int)$row['c_id'] ?></td>
               <td>
                 <strong><?= e($row['c_fname'] . ' ' . $row['c_lname']) ?></strong>
-                <div class="field-hint"><?= e($row['c_sex']) ?></div>
+                <?php if (!empty($row['family_name'])): ?>
+                  <span class="badge badge-info"><?= e($row['family_name']) ?></span>
+                <?php endif; ?>
+                <div class="field-hint"><?= e($row['c_sex']) ?><?= (float)($row['credit_limit'] ?? 0) > 0 ? (' &bull; Khata Limit: ' . e(format_currency((float)$row['credit_limit']))) : '' ?></div>
               </td>
               <td class="num" data-value="<?= (int)$row['c_age'] ?>">
                 <?= (int)$row['c_age'] ?> yrs
@@ -91,6 +98,9 @@ render_page_start('Customers', 'admin', (string)$_SESSION['user'], 'Manage regis
               <td class="num" data-value="<?= $pts ?>"><a href="loyalty.php" class="badge <?= e($tier['class']) ?>" style="text-decoration:none;"><?= e($tier['label']) ?> &bull; <?= $pts ?> pts</a></td>
               <td>
                 <div class="table-actions">
+                  <a class="btn btn-sm btn-secondary" href="customer-khata.php?cid=<?= (int)$row['c_id'] ?>" title="Customer Credit Khata Ledger">
+                    <?= icon('receipt', 14) ?><span>Khata</span>
+                  </a>
                   <a class="btn btn-sm btn-secondary" href="patient-history.php?cid=<?= (int)$row['c_id'] ?>" title="Medication History & Repeat Order">
                     <?= icon('history', 14) ?><span>History</span>
                   </a>
